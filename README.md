@@ -1,67 +1,107 @@
-# FTC #25577 ZAĞANOS — Control Systems, AutoTuners & 3D RK4 Shot Engine
+# FTC #25577 ZAĞANOS — Drop-In Flywheel Control, Tunars & 3D RK4 Shot Engine
 
-Reference Java controllers, on-robot system-identification AutoTuners, calibrated 1 ms Python research simulators, precomputed 3D shoot-on-the-move (SOTM) ballistic lookup tables, and sanitized December 2026 tournament telemetry from **FTC Team #25577 ZAĞANOS**.
+Drop-in dead-time flywheel control (`FsaShooter` + `ShooterTunar` + `BallTunar`), CR-servo turret (`Turret` + `TurretTunar`), 3D RK4 physics shot engine (`ShotTableM7`), calibrated Python simulators, and real tournament telemetry from **FTC Team #25577 ZAĞANOS**.
 
-> **Live Interactive Documentation & Benchmarks:**
-> - **Shooter Control & Sim Lab:** https://boobuzz.tunapro.xyz/docs/shooter/
-> - **CR-Servo Turret (Smith + DOB):** https://boobuzz.tunapro.xyz/docs/turret/
-> - **3D RK4 Ballistics & Shot Engine:** https://boobuzz.tunapro.xyz/docs/ballistics/
-> - **Interactive Telemetry Dashboard:** https://boobuzz.tunapro.xyz/docs/dash/
-
----
-
-## Benchmark Highlights (Real Robot & Tournament Data)
-
-| Subsystem | Metric | Standard FTC Baseline | ZAĞANOS Deployed / Research | Source |
-|---|---|---:|---:|---|
-| **Flywheel Shooter** | Synthetic ball drop recovery (`recMs`) | `479–803 ms` (Lambda PI) | **`167 ms`** (`FSA_QUAD25`, 11-candidate tuner) | [`shooter/data/shooter_tuner_11_candidates.csv`](shooter/data/shooter_tuner_11_candidates.csv) |
-| **Flywheel Shooter** | Live 4-ball burst RPM spread | `49.3 RPM` (PI @ 10.65 V) | **`23.3 RPM`** (10.9 V) · **`6.2 RPM`** (9.19 V) | [`shooter/data/shooter_fsa_burst_waveform.csv`](shooter/data/shooter_fsa_burst_waveform.csv) |
-| **Flywheel Shooter** | Tournament match mean `ΔRPM` (126 qual shots) | `-402..-442 RPM` w/o voltage comp | **`-0.5` to `-10.7 RPM`** even at `8.56 V` sag | [`shooter/data/shooter_qual_126_shots.csv`](shooter/data/shooter_qual_126_shots.csv) |
-| **Flywheel Research Sim** | 4-ball burst recovery / overshoot / calm chatter | `204.6 ms` / `+9.1 RPM` / `0.231` (`Baseline_FSA`) | **`186.0 ms`** / **`+6.5 RPM`** / **`0.033`** (`HMM_WriteStamp`, 7× lower chatter) | [`shooter/sim/exp2_results.json`](shooter/sim/exp2_results.json) |
-| **Flywheel Research Sim** | Belt-slip (`-40%`) & 1-motor-loss fault recovery | `-63..-83 RPM` SS error + `5.5 Hz` limit cycle | **`+5.7..+9.0 RPM`** SS error, **0 limit cycles** (`MMAE_AdaptiveFSA_KeepFSA`) | [`shooter/sim/exp2_results.json`](shooter/sim/exp2_results.json) |
-| **CR-Servo Turret** | 170°–217° large step settle & overshoot | Classic PID: `±2–5°` limit cycle (`74–78 ms` dead time) | **`0.95–1.23 s`**, **`0.00°–0.05°` overshoot** (`SMITH_DOB`) | [`turret/data/turret_step_response.csv`](turret/data/turret_step_response.csv) |
-| **CR-Servo Turret** | Tournament firing error `\|turret_err\|` (139 shots) | `±3–10°` lag during chassis rotation | **`0.97°–1.34°`** qual mean · **`0.45°`** SOTM | [`turret/data/turret_qual_and_corner_shots.csv`](turret/data/turret_qual_and_corner_shots.csv) |
-| **3D RK4 Shot Engine** | Precomputed 3D `(d, v_rad, hood)` SOTM table | Vacuum virtual goal (`+6.7..+9.4 in` overshoot @ 80 in/s) | **`32,760` cells** (`513 KB`), `<0.5 in` vertical, **`O(1)`** lookup | [`shot-engine/data/m7_shot_table.bin`](shot-engine/data/m7_shot_table.bin) |
-| **3D RK4 Shot Engine** | Full recalibration after hood rebuild | Re-measure every distance manually | **5 physics params** (`FIT_A`): **27 shots / 8.5 min** | [`shot-engine/data/night_before_69_calibration.csv`](shot-engine/data/night_before_69_calibration.csv) |
+> *Why **Tunar**? Named after our lead, Tuna.*
+>
+> **Live Interactive Charts & Guides:**
+> [Shooter Control & Sim Lab](https://boobuzz.tunapro.xyz/docs/shooter/) ·
+> [CR-Servo Turret](https://boobuzz.tunapro.xyz/docs/turret/) ·
+> [3D RK4 Ballistics](https://boobuzz.tunapro.xyz/docs/ballistics/) ·
+> [Telemetry Dashboard](https://boobuzz.tunapro.xyz/docs/dash/)
 
 ---
 
-## Repository Layout
+## 3-Minute Quick Start (Flywheel — Zero Dependencies)
 
-```text
-boobuzz-control-pub/
-├── shooter/
-│   ├── README.md          # FSA_QUAD25, 6-phase ShooterTunar, HMM/MMAE & beam-break sims
-│   ├── java/              # Shooter.java, ShotDetector.java, ShooterTunarCore.java, AutoTunarCore.java, ShooterTunar.java
-│   ├── sim/               # Calibrated 1 ms Python simulator suite + JSON benchmark results
-│   └── data/              # 4 sanitized competition & tuner CSVs
-├── turret/
-│   ├── README.md          # CR-servo SMITH_DOB, Asymmetric Rational FF, 5-phase TurretTunar, stall forensics
-│   ├── java/              # Turret.java, TurretTunarCore.java, TurretTunar.java
-│   └── data/              # 4 sanitized FF sweep, step response, match shot & stall forensics CSVs
-├── shot-engine/
-│   ├── README.md          # 5-param FIT_A 3D RK4, Cubic Hermite, 32,760-cell 3D SOTM, BucketShotSolver
-│   ├── java/              # ShotTableM7.java, ShotTableM7Builder.java, ShotPhysics.java, BucketShotSolver.java, AimSolver.java, FieldGeom.java, ShotTableGen.java
-│   └── data/              # 3 sanitized ballistics CSVs + prebuilt m7_shot_table.bin (513 KB)
-└── docs/
-    ├── control_benchmark_report.md  # Full Turkish technical benchmark report (Shooter + Turret)
-    └── shot_engine_report.md        # Full Turkish technical report (Ballistics + M7 Shot Engine)
+Everything in [`shooter/dropin/`](shooter/dropin/) compiles cleanly with **0 warnings against FTC SDK 12.0.0** and has zero third-party dependencies.
+
+### Step 1 — Copy 2 files into your `TeamCode`
+- [`shooter/dropin/FsaShooter.java`](shooter/dropin/FsaShooter.java)
+- [`shooter/dropin/ShooterTunarOpMode.java`](shooter/dropin/ShooterTunarOpMode.java)
+
+### Step 2 — Run **Shooter Tunar** (~60 s, no balls or feeder needed)
+Edit the 8 constants at the top of `ShooterTunarOpMode.java` (`MOTOR_1_NAME`, `MOTOR_2_NAME` [set `""` for 1 motor], `MOTOR_1_REVERSE`, `MOTOR_2_REVERSE`, `TICKS_PER_REV`, `WORKING_RPM_MIN/MAX`, `OUTPUT_JSON_PATH`), select **Shooter Tunar** on the Driver Station, and press **A**.
+
+It automatically checks motor direction/wiring (`MOTOR`), fits feedforward (`FF`), identifies dead time `L` and acceleration gain `b0` (`PLANT`), measures real encoder noise (`NOISE`), and runs a live drop-recovery shootout (`VALIDATE`). On completion it:
+- Auto-saves `/sdcard/FIRST/tunar/shooter_tunar.json`
+- Prints a 1-line copy-paste `shooter.setGains(...)` call on the Driver Station
+
+### Step 3 — Paste 3 lines into TeleOp / Auto
+
+**Option A — Auto-load JSON (recommended):**
+```java
+FsaShooter shooter = new FsaShooter(m1, m2, 28.0, voltageSensor) // omit m2 for 1 motor
+        .setDirections(false, true)
+        .loadJson(); // reads /sdcard/FIRST/tunar/shooter_tunar.json
+
+// Inside loop():
+shooter.setTargetRpm(1400);
+shooter.update();
 ```
 
+**Option B — Manual 1-line gains (printed by Shooter Tunar):**
+```java
+FsaShooter shooter = new FsaShooter(m1, m2, 28.0, voltageSensor)
+        .setDirections(false, true)
+        .setGains(kS, kV, kP, kI, kQ, deadTimeSec, plantAccel); // paste from Driver Station
+
+// Inside loop():
+shooter.setTargetRpm(1400);
+shooter.update();
+```
+
+### Step 4 *(Optional)* — Run **Ball Tunar** (3–5 shots)
+Copy [`shooter/dropin/BallTunarOpMode.java`](shooter/dropin/BallTunarOpMode.java) and fire 3–5 shots (via feeder motor/CRServo or hand-feeding with `FEEDER_MOTOR_NAME = ""`). It measures your flywheel's exact ball RPM drop & contact duration and updates `/sdcard/FIRST/tunar/shooter_tunar.json` in place while preserving all `ShooterTunar` gains.
+
+*Skip Step 4 if you want — `FsaShooter` works out of the box using automatic `8%` drop scaling (`0.08 * targetRpm`) plus your measured `noiseStdRpm`.*
+
 ---
 
-## Honest Field Lessons (Included in the Data)
+## Repository Map (Drop-In vs. Reference)
 
-This repository deliberately preserves **real playoff failure modes** alongside our wins:
-
-1. **Belt-Slip / Single-Motor FSA Hallucination:** During playoffs, a thrown GT2 belt dropped one of the two shooter motors (`~50%` torque). Because our deployed `FSA_QUAD25` predictor assumed the healthy nominal gain `b0`, it predicted acceleration that never arrived and entered a `1.00 ↔ 0.00` (`5.5 Hz`) limit cycle ([`shooter_belt_slip_limit_cycle.csv`](shooter/data/shooter_belt_slip_limit_cycle.csv)). Our post-season research simulator ([`shooter/sim/exp2_zero_overshoot_and_oracle.py`](shooter/sim/exp2_zero_overshoot_and_oracle.py)) reproduces this exact fault and solves it cleanly via decoupled `HMM_WriteStamp` + online `(u_bias, b0_hat)` `MMAE_AdaptiveFSA_KeepFSA`.
-2. **Turret Harness Snag Forensics:** Every single match stall (`11/11`) occurred strictly in the `+` rotation direction between `+11.5°` and `+22.8°` when `hood = 0.10`, followed by a `-2.9°` to `-4.5°` elastic springback ([`turret_stall_events.csv`](turret/data/turret_stall_events.csv)).
+| Folder | Type | Contents |
+|---|---|---|
+| [`shooter/dropin/`](shooter/dropin/) | **Standalone Drop-In** | `FsaShooter.java`, `ShooterTunarOpMode.java`, `BallTunarOpMode.java` — zero dependencies, FTC SDK 12.0.0 verified (0 warnings) |
+| [`shooter/sim/`](shooter/sim/) & [`shooter/data/`](shooter/data/) | **Research & Data** | 4 calibrated 1 ms Python simulators + 4 competition/Tunar CSVs (`126` qual shots, burst waveforms, belt-slip forensics) |
+| [`shooter/reference/`](shooter/reference/) | **TeamCode Reference** | Full ZAĞANOS shooter TeamCode (`Shooter.java`, `ShotDetector.java`, `ShooterTunarCore.java`, `AutoTunarCore.java`, `ShooterTunar.java`) |
+| [`turret/`](turret/) | **Reference + Data** | CR-servo `SMITH_DOB` + asymmetric rational FF + 5-phase `TurretTunar` reference (`turret/java/`) + 4 CSVs (`0.95–1.23 s` 180° settle, `0.00°–0.05°` overshoot, stall forensics) |
+| [`shot-engine/`](shot-engine/) | **Pure Java + Reference** | Standalone pure-Java `ShotTableM7.java` + `ShotTableGen.java` + reference `ShotPhysics`, `ShotTableM7Builder`, `BucketShotSolver`, `AimSolver`, `FieldGeom` + `m7_shot_table.bin` (`32,760` cells, `<0.5 in`) + 3 CSVs |
+| [`docs/`](docs/) | **Technical Reports** | Deep-dive benchmark & ballistics reports ([`control_benchmark_report.md`](docs/control_benchmark_report.md), [`shot_engine_report.md`](docs/shot_engine_report.md)) |
+| [`AGENTS.md`](AGENTS.md) | **AI Agent Guide** | Integration rules and safety checklist for LLM coding agents helping FTC teams |
 
 ---
 
-## Quick Start (Python Research Simulators)
+## Flywheel Benchmark Snapshot
 
-The Java files under `*/java/` are clean reference snapshots from our FTC Robot Controller `TeamCode` project. The Python simulator suite under `shooter/sim/` is self-contained and runs out of the box with `numpy` and `scipy`:
+Calibrated 1 ms continuous-time flywheel plant matching real tournament 4-ball bursts (`205 ms` spacing @ `1403 RPM`, `N = 40`, [`shooter/sim/exp3_beambreak_results.json`](shooter/sim/exp3_beambreak_results.json)):
+
+| Controller | Full Recovery (med) | Calm True Jitter (`σ`) | Ball-2 Signed Error | Notes |
+|---|---:|---:|---:|---|
+| `SIMC_PI` | `306.0 ms` | `±5.1 RPM` | `-67.0 RPM` | Only `56.9%` of shots inside safe window |
+| `Baseline_FSA` | `233.1 ms` | `±14.4 RPM` | `-30.4 RPM` | Deployed in tournament; `0.231` calm power chatter |
+| **`HMM WriteStamp FSA`** (`FsaShooter`) | **`197.5 ms`** | **`±5.0 RPM`** | **`-3.1 RPM`** | **7× quieter** (`0.033` chatter), `+6.5 RPM` overshoot, `100%` in window |
+| `Oracle` (known ball torque) | `189.3 ms` | `±5.2 RPM` | `-12.4 RPM` | Physical lower bound without upstream pre-trigger |
+
+> **Upstream Sensor Bonus (40 ms Beam-Break / ToF):** Pre-triggering 40 ms before flywheel contact cuts full recovery to **`160.8 ms`** (`109.6 RPM` max drop vs `166.0 RPM` sensorless) with `+7.1 RPM` overshoot. A `0 ms` impact-instant sensor scores `198.6 ms` — confirming sensorless `HMM WriteStamp` already matches an impact-instant sensor.
+
+**Real Tournament Proof & Honest Lessons:**
+- **Real robot:** `167 ms` synthetic recovery vs `479–803 ms` Lambda PI ([`shooter_tuner_11_candidates.csv`](shooter/data/shooter_tuner_11_candidates.csv)); `-0.5` to `-10.7 RPM` mean error across 126 qual shots down to `8.56 V` sag ([`shooter_qual_126_shots.csv`](shooter/data/shooter_qual_126_shots.csv)).
+- **Playoff belt-slip solved:** Throwing one belt caused nominal FSA to enter a `5.5 Hz` limit cycle ([`shooter_belt_slip_limit_cycle.csv`](shooter/data/shooter_belt_slip_limit_cycle.csv)); `FsaShooter` includes decoupled `1.0 s` fault confirmation + optional online `(uBias, b0Hat)` KeepFSA repair.
+
+---
+
+## Adapting to Different Robots (Pitfalls Already Handled)
+
+- **Heavy vs. light flywheels:** Run optional `BallTunarOpMode` to measure your exact RPM drop & contact duration — or skip it and rely on automatic `0.08 * targetRpm` scaling + your `ShooterTunar`-measured `noiseStdRpm`.
+- **1-motor vs. 2-motor, CPR & gear ratios:** Set `MOTOR_2_NAME = ""` for single-motor shooters. Stage 0 (`MOTOR`) verifies motor polarity and `m2/m1` health ratio before spinning up; Stage 1 (`FF`) auto-probes breakaway starting from `u = 0.10`. Supports arbitrary `TICKS_PER_REV`, `setGearRatio(...)`, and automatic 16-bit REV Hub velocity wrap-around expansion.
+- **Any loop rate (`20 Hz` – `120 Hz`):** Both the FSA dead-time ring buffer and the 10-state `HMM_Duration` ball/fault detector are strictly time-indexed (`dt`-invariant).
+- **`RUN_WITHOUT_ENCODER` & 50 ms raw voltage comp:** Enforced automatically by `FsaShooter`. Battery voltage is polled raw every `50 ms` and applied to **feedforward only** (never divides PI feedback by lagging 250 ms cached SDK voltage).
+- **Safe fault-repair philosophy:** `faultAutoRepairEnabled` is **`false` by default**. When a belt slips or motor drops for `1.0 s`, `shooter.isFaultConfirmed()` trips so you can alert the driver (gamepad rumble / DS telemetry) without surprising them mid-match — and optionally engage repair via `shooter.enableFaultRepairNow()` or `setFaultAutoRepairEnabled(true)` after bench testing.
+
+---
+
+## Running the Python Research Simulators
 
 ```bash
 pip install numpy scipy
@@ -69,8 +109,6 @@ python3 shooter/sim/exp2_zero_overshoot_and_oracle.py
 python3 shooter/sim/exp3_beambreak_sensor.py
 ```
 
----
-
 ## License
 
-Released under the [MIT License](LICENSE) — Copyright © 2026 FTC Team #25577 ZAĞANOS.
+MIT License — Copyright © 2026 FTC Team #25577 ZAĞANOS. See [`LICENSE`](LICENSE).
