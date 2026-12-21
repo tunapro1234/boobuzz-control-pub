@@ -1438,7 +1438,7 @@ class CtrlAdaptiveQKalmanFSA(FSABaseController):
 
 
 class CtrlClassicalSIMCPI(FSABaseController):
-    """Classical SIMC / Tyreus-Luyben PI (no dead-time predictor, kQ=0, exact tuner gains)."""
+    """Classical SIMC / Tyreus-Luyben PI (no dead-time predictor, kQ=0, exact tunar gains)."""
 
     name = "Classical_SIMC_PI"
 

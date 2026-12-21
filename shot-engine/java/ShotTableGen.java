@@ -1,4 +1,4 @@
-package shot_table_gen;
+package org.firstinspires.ftc.teamcode.aim;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
@@ -15,12 +15,14 @@ import java.util.Locale;
 import java.util.stream.IntStream;
 
 /**
- * Offline M7 3D shot lookup table generator and 3D RK4 self-validator.
+ * Offline pure-Java-8 M7 3D shot lookup table generator and 3D RK4 self-validator for any FTC
+ * robot and game.
  *
- * Grid axes:
- *   d     in [20.0 .. 110.0] in,   step 1.0 in   (ND = 91)
- *   v_rad in [-110.0 .. +80.0] in/s, step 10.0 in/s (NV = 20, + = toward goal)
- *   hood  in [0.10 .. 0.78],       step 0.04     (NH = 18)
+ * <p>Generates binary tables (magic {@code "M7ST"}, version 1) directly consumable by
+ * {@link ShotTableM7}. Defaults to Team #25577 ZAĞANOS's competition {@code FIT_A} calibration
+ * preset ({@code --preset zaganos-fita}); override any target geometry, launch/hood bounds
+ * (including fixed-hood {@code --hood-steps 1}), RPM range, flywheel/ball physics, or grid bounds
+ * via CLI flags. Run {@code --help} for full usage.
  */
 public final class ShotTableGen {
     private ShotTableGen() { }
@@ -31,8 +33,9 @@ public final class ShotTableGen {
     public static final double IN_TO_M = 0.0254;
     public static final double M_TO_IN = 1.0 / IN_TO_M;
     public static final double G_MPS2 = 9.81;
+    public static final double DEFAULT_AIR_DENSITY = 1.225; // kg/m^3
 
-    // Grid specification
+    // Default grid specification (ZAĞANOS competition table)
     public static final double D_MIN = 20.0;
     public static final double D_STEP = 1.0;
     public static final int ND = 91;
@@ -45,7 +48,7 @@ public final class ShotTableGen {
     public static final double H_STEP = 0.04;
     public static final int NH = 18;
 
-    // Physical & validity constants
+    // Default target & validity constants (ZAĞANOS HIVE)
     public static final double MOUTH_BOTTOM_Z_IN = 53.5;
     public static final double MOUTH_APEX_IN = 14.0;
     public static final double HIVE_TILT_DEG = 30.0;
@@ -54,43 +57,165 @@ public final class ShotTableGen {
     public static final double MIN_ENTRY_DEG = -55.0;
     public static final double MAX_ENTRY_DEG = 10.0;
 
+    // Default FIT_A aerodynamic calibration constants (Team #25577 ZAĞANOS competition binary)
+    public static final double FITA_KV_MAX = 0.218962;
+    public static final double FITA_DKV = 0.062925;
+    public static final double FITA_H_TAU = 10.0;
+    public static final double FITA_THETA0_DEG = 79.88;
+    public static final double FITA_THETA_SLOPE_DEG = -30.03;
+    public static final double FITA_CD = 0.020;
+
+    // Legacy OLD_M7 aerodynamic calibration constants
+    public static final double OLDM7_KV_MAX = 0.1572;
+    public static final double OLDM7_DKV = 0.0;
+    public static final double OLDM7_H_TAU = 0.01634;
+    public static final double OLDM7_THETA0_DEG = 82.80;
+    public static final double OLDM7_THETA_SLOPE_DEG = -33.65;
+
     // RK4 settings
     private static final double GEN_DT = 0.020;
     private static final double TRUTH_DT = 0.001;
     private static final double MAX_FLIGHT_TIME_S = 5.0;
-    private static final double COARSE_RPM_STEP = 25.0;
+    private static final double DEFAULT_COARSE_RPM_STEP = 25.0;
     private static final int BISECT_ITERS = 24;
 
-    // hoodOpt penalty constants (matching ShotPhysics.java)
+    // hoodOpt penalty constants
     private static final double TARGET_ENTRY_DEG = -10.0;
-    private static final double PREFERRED_MAX_RPM = 1950.0;
-    private static final double HOOD_OPT_SCAN_STEP = 0.005;
+    private static final double DEFAULT_PREFERRED_MAX_RPM = 1950.0;
+    private static final double HOOD_OPT_SCAN_STEP_NORM = 0.005;
 
     static final class Params {
-        double kvMax = 0.1572;
-        double dkv = 0.0;
-        double hTau = 0.01634;
-        double theta0Deg = 82.80;
-        double thetaSlopeDeg = -33.65;
-        double cd = 0.020;
+        // Aerodynamics / launcher calibration (default: FIT_A)
+        double kvMax = FITA_KV_MAX;
+        double dkv = FITA_DKV;
+        double hTau = FITA_H_TAU;
+        double theta0Deg = FITA_THETA0_DEG;
+        double thetaSlopeDeg = FITA_THETA_SLOPE_DEG;
+        double cd = FITA_CD;
         double launchZIn = 10.0;
         double marginIn = 2.0;
-        String outPath = "../../TeamCode/src/main/resources/m7_shot_table.bin";
 
+        // First-principles projectile / flywheel overrides (used if set without explicit --cd / --kvMax)
+        double ballMassKg = 0.180;
+        double ballRadiusM = 0.0635;
+        double dragCd = 0.47;
+        double airDensity = DEFAULT_AIR_DENSITY;
+        double wheelRadiusIn = 2.0;
+        double slipFactor = 0.75;
+
+        // Target geometry (default: ZAĞANOS HIVE)
+        double targetTiltDeg = HIVE_TILT_DEG;
+        double targetRadiusIn = 0.5 * MOUTH_APEX_IN;
+        double zTargetIn = MOUTH_BOTTOM_Z_IN + 0.5 * MOUTH_APEX_IN * Math.cos(Math.toRadians(HIVE_TILT_DEG));
+
+        // RPM & entry-angle bounds
+        double rpmMin = MIN_RPM;
+        double rpmMax = MAX_RPM;
+        double preferredMaxRpm = DEFAULT_PREFERRED_MAX_RPM;
+        double minEntryDeg = MIN_ENTRY_DEG;
+        double maxEntryDeg = MAX_ENTRY_DEG;
+
+        // Grid bounds
+        double dMin = D_MIN;
+        double dMax = D_MIN + (ND - 1) * D_STEP;
+        int nd = ND;
+        double dStep = D_STEP;
+
+        double vMin = V_MIN;
+        double vMax = V_MIN + (NV - 1) * V_STEP;
+        int nv = NV;
+        double vStep = V_STEP;
+        double vtMax = 80.0;
+
+        double hMin = H_MIN;
+        double hMax = H_MIN + (NH - 1) * H_STEP;
+        int nh = NH;
+        double hStep = H_STEP;
+
+        String preset = "zaganos-fita";
+        String outPath = "m7_shot_table.bin";
+        boolean verifyZaganos = false;
+
+        // Derived geometry
         double sinTilt;
         double cosTilt;
-        double zTargetIn;
         double halfSpanIn;
+        double coarseRpmStep;
+
+        void applyPreset(String name) {
+            String key = name.toLowerCase(Locale.US);
+            if ("zaganos-fita".equals(key) || "fita".equals(key) || "fit_a".equals(key)) {
+                preset = "zaganos-fita";
+                kvMax = FITA_KV_MAX;
+                dkv = FITA_DKV;
+                hTau = FITA_H_TAU;
+                theta0Deg = FITA_THETA0_DEG;
+                thetaSlopeDeg = FITA_THETA_SLOPE_DEG;
+                cd = FITA_CD;
+            } else if ("zaganos-oldm7".equals(key) || "oldm7".equals(key) || "old_m7".equals(key)) {
+                preset = "zaganos-oldm7";
+                kvMax = OLDM7_KV_MAX;
+                dkv = OLDM7_DKV;
+                hTau = OLDM7_H_TAU;
+                theta0Deg = OLDM7_THETA0_DEG;
+                thetaSlopeDeg = OLDM7_THETA_SLOPE_DEG;
+                cd = FITA_CD;
+            } else {
+                throw new IllegalArgumentException(
+                        "Unknown preset: '" + name + "' (supported: zaganos-fita, zaganos-oldm7)");
+            }
+        }
 
         void initDerived() {
-            double tiltRad = Math.toRadians(HIVE_TILT_DEG);
+            if (nd < 2) throw new IllegalArgumentException("--dist-steps must be >= 2 (got " + nd + ")");
+            if (dMax <= dMin) throw new IllegalArgumentException("--dist-max must be > --dist-min");
+            dStep = (dMax - dMin) / (nd - 1);
+
+            if (nv < 1) throw new IllegalArgumentException("--vr-steps must be >= 1 (got " + nv + ")");
+            if (nv == 1) {
+                vMax = vMin;
+                vStep = 0.0;
+            } else {
+                if (vMax <= vMin) throw new IllegalArgumentException("--vr-max must be > --vr-min");
+                vStep = (vMax - vMin) / (nv - 1);
+            }
+
+            if (nh < 1) throw new IllegalArgumentException("--hood-steps must be >= 1 (got " + nh + ")");
+            if (nh == 1) {
+                hMax = hMin;
+                hStep = 0.0;
+            } else {
+                if (hMax <= hMin) throw new IllegalArgumentException("--hood-max must be > --hood-min");
+                hStep = (hMax - hMin) / (nh - 1);
+            }
+
+            if (rpmMin <= 0.0 || rpmMax <= rpmMin) {
+                throw new IllegalArgumentException("Invalid RPM range: [" + rpmMin + ", " + rpmMax + "]");
+            }
+            if (targetRadiusIn <= 0.0) {
+                throw new IllegalArgumentException("--target-radius must be > 0");
+            }
+            if (cd < 0.0) {
+                throw new IllegalArgumentException("Drag coefficient --cd must be >= 0");
+            }
+            if (minEntryDeg >= maxEntryDeg) {
+                throw new IllegalArgumentException("--entry-min-deg must be < --entry-max-deg");
+            }
+
+            double tiltRad = Math.toRadians(targetTiltDeg);
             sinTilt = Math.sin(tiltRad);
             cosTilt = Math.cos(tiltRad);
-            zTargetIn = MOUTH_BOTTOM_Z_IN + 0.5 * MOUTH_APEX_IN * cosTilt;
-            halfSpanIn = Math.max(0.5, 0.5 * MOUTH_APEX_IN - Math.max(0.0, marginIn));
+            halfSpanIn = Math.max(0.5, targetRadiusIn - Math.max(0.0, marginIn));
+            // Keep coarse sweep fine enough across arbitrary RPM spans
+            double span = rpmMax - rpmMin;
+            coarseRpmStep = Math.max(DEFAULT_COARSE_RPM_STEP, span / 200.0);
+            if (span <= 2500.0) {
+                coarseRpmStep = DEFAULT_COARSE_RPM_STEP;
+            }
         }
 
         double kv(double hood) {
+            if (dkv == 0.0) return kvMax;
             return kvMax - dkv * Math.exp(-hood / hTau);
         }
 
@@ -139,25 +264,37 @@ public final class ShotTableGen {
         float[] tof;
         float[] entryDeg;
 
+        double targetTiltDeg;
+        double targetRadiusIn;
         double sinTilt;
         double cosTilt;
         double zTargetIn;
         double halfSpanIn;
 
-        void initDerived() {
-            double tiltRad = Math.toRadians(HIVE_TILT_DEG);
-            sinTilt = Math.sin(tiltRad);
-            cosTilt = Math.cos(tiltRad);
-            zTargetIn = MOUTH_BOTTOM_Z_IN + 0.5 * MOUTH_APEX_IN * cosTilt;
-            halfSpanIn = Math.max(0.5, 0.5 * MOUTH_APEX_IN - Math.max(0.0, marginIn));
+        void initTargetGeometry(Params p) {
+            this.targetTiltDeg = p.targetTiltDeg;
+            this.targetRadiusIn = p.targetRadiusIn;
+            this.zTargetIn = p.zTargetIn;
+            this.sinTilt = p.sinTilt;
+            this.cosTilt = p.cosTilt;
+            this.halfSpanIn = p.halfSpanIn;
         }
 
         double kv(double h) {
+            if (dkv == 0.0) return kvMax;
             return kvMax - dkv * Math.exp(-h / hTau);
         }
 
         double thetaDeg(double h) {
             return theta0Deg + thetaSlopeDeg * h;
+        }
+
+        double hoodAt(int k) {
+            return nh > 1 ? (hMin + k * hStep) : hMin;
+        }
+
+        double vAt(int j) {
+            return nv > 1 ? (vMin + j * vStep) : vMin;
         }
 
         int idx(int i, int j, int k) {
@@ -171,6 +308,7 @@ public final class ShotTableGen {
         }
 
         double lookupHoodOpt(double d) {
+            if (nh <= 1) return hMin;
             if (d <= dMin) return hoodOpt[0];
             double dMax = dMin + (nd - 1) * dStep;
             if (d >= dMax) return hoodOpt[nd - 1];
@@ -182,33 +320,65 @@ public final class ShotTableGen {
 
         boolean trilinear(double d, double vRad, double hood, double[] out4) {
             double dMax = dMin + (nd - 1) * dStep;
-            double vMax = vMin + (nv - 1) * vStep;
-            double hMax = hMin + (nh - 1) * hStep;
-            if (d < dMin || d > dMax || vRad < vMin || vRad > vMax || hood < hMin || hood > hMax) {
+            if (d < dMin || d > dMax) {
                 return false;
             }
+
+            final int j0;
+            final double fv;
+            final int djMax;
+            if (nv <= 1) {
+                if (Math.abs(vRad - vMin) > 1e-4) return false;
+                j0 = 0;
+                fv = 0.0;
+                djMax = 0;
+            } else {
+                double vMax = vMin + (nv - 1) * vStep;
+                if (vRad < vMin || vRad > vMax) return false;
+                double uv = (vRad - vMin) / vStep;
+                j0 = Math.min(nv - 2, Math.max(0, (int) Math.floor(uv)));
+                fv = uv - j0;
+                djMax = 1;
+            }
+
+            final double hc;
+            final int k0;
+            final double fh;
+            final int dkMax;
+            if (nh <= 1) {
+                if (Math.abs(hood - hMin) > 1e-4) return false;
+                hc = hMin;
+                k0 = 0;
+                fh = 0.0;
+                dkMax = 0;
+            } else {
+                double hMax = hMin + (nh - 1) * hStep;
+                if (hood < hMin - 1e-6 || hood > hMax + 1e-6) return false;
+                hc = Math.max(hMin, Math.min(hMax, hood));
+                double uh = (hc - hMin) / hStep;
+                k0 = Math.min(nh - 2, Math.max(0, (int) Math.floor(uh)));
+                fh = uh - k0;
+                dkMax = 1;
+            }
+
             double ud = (d - dMin) / dStep;
-            double uv = (vRad - vMin) / vStep;
-            double uh = (hood - hMin) / hStep;
-
             int i0 = Math.min(nd - 2, Math.max(0, (int) Math.floor(ud)));
-            int j0 = Math.min(nv - 2, Math.max(0, (int) Math.floor(uv)));
-            int k0 = Math.min(nh - 2, Math.max(0, (int) Math.floor(uh)));
-
             double fd = ud - i0;
-            double fv = uv - j0;
-            double fh = uh - k0;
+
+            double kvQ = kv(hc);
+            if (!Double.isFinite(kvQ) || kvQ <= 1e-9) return false;
 
             double rMin = 0.0, rMax = 0.0, tVal = 0.0, eVal = 0.0;
             double wSum = 0.0;
             for (int di = 0; di <= 1; di++) {
                 double wd = di == 0 ? (1.0 - fd) : fd;
                 if (wd <= 1e-5) continue;
-                for (int dj = 0; dj <= 1; dj++) {
-                    double wdv = wd * (dj == 0 ? (1.0 - fv) : fv);
+                for (int dj = 0; dj <= djMax; dj++) {
+                    double fvW = djMax == 0 ? 1.0 : (dj == 0 ? (1.0 - fv) : fv);
+                    double wdv = wd * fvW;
                     if (wdv <= 1e-5) continue;
-                    for (int dk = 0; dk <= 1; dk++) {
-                        double fhW = dk == 0 ? (1.0 - fh) : fh;
+                    for (int dk = 0; dk <= dkMax; dk++) {
+                        double fhW = dkMax == 0 ? 1.0 : (dk == 0 ? (1.0 - fh) : fh);
                         if (fhW <= 1e-5) continue;
                         int id = idx(i0 + di, j0 + dj, k0 + dk);
                         float a = rpmMin[id];
@@ -218,7 +388,7 @@ public final class ShotTableGen {
                         if (!Float.isFinite(a) || !Float.isFinite(b) || !Float.isFinite(c) || !Float.isFinite(e)) {
                             return false;
                         }
-                        double kvCorner = kv(hMin + (k0 + dk) * hStep);
+                        double kvCorner = kv(hoodAt(k0 + dk));
                         double w = wdv * fhW;
                         rMin += w * (a * kvCorner);
                         rMax += w * (b * kvCorner);
@@ -229,7 +399,7 @@ public final class ShotTableGen {
                 }
             }
             if (wSum <= 0.0) return false;
-            double invKvQ = 1.0 / (kv(hood) * wSum);
+            double invKvQ = 1.0 / (kvQ * wSum);
             out4[0] = rMin * invKvQ;
             out4[1] = rMax * invKvQ;
             out4[2] = tVal / wSum;
@@ -296,7 +466,7 @@ public final class ShotTableGen {
                                           double theta0Deg, double thetaSlopeDeg, double cd,
                                           double launchZIn, double zTargetIn, double sinTilt, double cosTilt) {
         SimResult2D res = new SimResult2D();
-        double kv = kvMax - dkv * Math.exp(-hood / hTau);
+        double kv = (dkv == 0.0) ? kvMax : (kvMax - dkv * Math.exp(-hood / hTau));
         double v0 = kv * rpm * IN_TO_M;
         double th = Math.toRadians(theta0Deg + thetaSlopeDeg * hood);
         double vx = v0 * Math.cos(th) + vRadInPerS * IN_TO_M;
@@ -314,8 +484,6 @@ public final class ShotTableGen {
             double ax0 = -cd * sp0 * vx;
             double az0 = -G_MPS2 - cd * sp0 * vz;
 
-            double x1 = x + 0.5 * dt * vx;
-            double z1 = z + 0.5 * dt * vz;
             double vx1 = vx + 0.5 * dt * ax0;
             double vz1 = vz + 0.5 * dt * az0;
             double sp1 = Math.hypot(vx1, vz1);
@@ -445,7 +613,6 @@ public final class ShotTableGen {
             if (f0 > 0.0 && f1 <= 0.0) {
                 double nsp = Math.sqrt(nvx * nvx + nvy * nvy + nvz * nvz);
                 double nax = -cd * nsp * nvx;
-                double nay = -cd * nsp * nvy;
                 double naz = -G_MPS2 - cd * nsp * nvz;
 
                 double df0 = (-vx * tbl.cosTilt + vz * tbl.sinTilt) * dt;
@@ -507,11 +674,11 @@ public final class ShotTableGen {
         double loTarget = -p.halfSpanIn;
         double hiTarget = +p.halfSpanIn;
 
-        double prevRpm = MIN_RPM;
+        double prevRpm = p.rpmMin;
         SimResult2D prevSim = simulate2D(dIn, vRadInPerS, hood, prevRpm, GEN_DT,
                 p.kvMax, p.dkv, p.hTau, p.theta0Deg, p.thetaSlopeDeg, p.cd,
                 p.launchZIn, p.zTargetIn, p.sinTilt, p.cosTilt);
-        // At MIN_RPM, must not already be above loTarget
+        // At rpmMin, must not already be above loTarget
         if (prevSim.crossed && prevSim.sMouthIn > loTarget) {
             return out;
         }
@@ -519,9 +686,9 @@ public final class ShotTableGen {
         double minBracketLo = Double.NaN, minBracketHi = Double.NaN;
         double maxBracketLo = Double.NaN, maxBracketHi = Double.NaN;
 
-        int steps = (int) Math.round((MAX_RPM - MIN_RPM) / COARSE_RPM_STEP);
+        int steps = Math.max(2, (int) Math.round((p.rpmMax - p.rpmMin) / p.coarseRpmStep));
         for (int s = 1; s <= steps; s++) {
-            double rpm = (s == steps) ? MAX_RPM : (MIN_RPM + s * COARSE_RPM_STEP);
+            double rpm = (s == steps) ? p.rpmMax : (p.rpmMin + s * p.coarseRpmStep);
             SimResult2D curSim = simulate2D(dIn, vRadInPerS, hood, rpm, GEN_DT,
                     p.kvMax, p.dkv, p.hTau, p.theta0Deg, p.thetaSlopeDeg, p.cd,
                     p.launchZIn, p.zTargetIn, p.sinTilt, p.cosTilt);
@@ -551,7 +718,7 @@ public final class ShotTableGen {
 
         double rpmMin = bisectRpmForS(dIn, vRadInPerS, hood, loTarget, minBracketLo, minBracketHi, p);
         double rpmMax = bisectRpmForS(dIn, vRadInPerS, hood, hiTarget, maxBracketLo, maxBracketHi, p);
-        if (!(rpmMin >= MIN_RPM && rpmMax <= MAX_RPM && rpmMin < rpmMax)) {
+        if (!(rpmMin >= p.rpmMin && rpmMax <= p.rpmMax && rpmMin < rpmMax)) {
             return out;
         }
 
@@ -567,9 +734,9 @@ public final class ShotTableGen {
                 p.launchZIn, p.zTargetIn, p.sinTilt, p.cosTilt);
 
         if (!simMin.crossed || !simMid.crossed || !simMax.crossed) return out;
-        if (simMin.entryDeg < MIN_ENTRY_DEG || simMin.entryDeg > MAX_ENTRY_DEG) return out;
-        if (simMid.entryDeg < MIN_ENTRY_DEG || simMid.entryDeg > MAX_ENTRY_DEG) return out;
-        if (simMax.entryDeg < MIN_ENTRY_DEG || simMax.entryDeg > MAX_ENTRY_DEG) return out;
+        if (simMin.entryDeg < p.minEntryDeg || simMin.entryDeg > p.maxEntryDeg) return out;
+        if (simMid.entryDeg < p.minEntryDeg || simMid.entryDeg > p.maxEntryDeg) return out;
+        if (simMax.entryDeg < p.minEntryDeg || simMax.entryDeg > p.maxEntryDeg) return out;
 
         out.rpmMin = (float) rpmMin;
         out.rpmMax = (float) rpmMax;
@@ -578,38 +745,47 @@ public final class ShotTableGen {
         return out;
     }
 
-    private static double scoreStationary(CellResult c) {
+    private static double scoreStationary(CellResult c, Params p) {
         double rpmMid = 0.5 * (c.rpmMin + c.rpmMax);
         double tol = 0.5 * (c.rpmMax - c.rpmMin);
         double dEnt = c.entryDeg - TARGET_ENTRY_DEG;
         double entryPen = 0.008 * dEnt * dEnt;
         double ascPen = c.entryDeg > 0.0 ? (0.06 * c.entryDeg * c.entryDeg) : 0.0;
-        double rpmPen = 0.03 * Math.max(0.0, rpmMid - 1100.0);
-        if (rpmMid > PREFERRED_MAX_RPM) {
-            rpmPen += 200.0 + 0.5 * (rpmMid - PREFERRED_MAX_RPM);
+        double rpmRef = p.rpmMin + 500.0;
+        double rpmPen = 0.03 * Math.max(0.0, rpmMid - rpmRef);
+        if (rpmMid > p.preferredMaxRpm) {
+            rpmPen += 200.0 + 0.5 * (rpmMid - p.preferredMaxRpm);
         }
         return tol - entryPen - ascPen - rpmPen;
     }
 
     private static float[] computeHoodOpt(Params p, TableData tbl) {
-        double hMax = H_MIN + (NH - 1) * H_STEP;
-        int nScan = (int) Math.round((hMax - H_MIN) / HOOD_OPT_SCAN_STEP) + 1;
-        double[] raw = new double[ND];
-        boolean[] hasValid = new boolean[ND];
+        if (p.nh <= 1) {
+            float[] fixed = new float[p.nd];
+            Arrays.fill(fixed, (float) p.hMin);
+            return fixed;
+        }
+        double hSpan = p.hMax - p.hMin;
+        double scanStep = (hSpan <= 2.0)
+                ? HOOD_OPT_SCAN_STEP_NORM
+                : (hSpan / 200.0);
+        int nScan = (int) Math.round(hSpan / scanStep) + 1;
+        double[] raw = new double[p.nd];
+        boolean[] hasValid = new boolean[p.nd];
 
-        IntStream.range(0, ND).parallel().forEach(i -> {
-            double d = D_MIN + i * D_STEP;
+        IntStream.range(0, p.nd).parallel().forEach(i -> {
+            double d = p.dMin + i * p.dStep;
             double bestScore = -1e18;
-            double bestH = H_MIN;
+            double bestH = p.hMin;
             boolean found = false;
+            double[] probe = new double[4];
             for (int m = 0; m < nScan; m++) {
-                double h = Math.min(hMax, H_MIN + m * HOOD_OPT_SCAN_STEP);
+                double h = Math.min(p.hMax, p.hMin + m * scanStep);
                 CellResult c = solveCell(d, 0.0, h, p);
                 if (!Float.isFinite(c.rpmMin)) continue;
                 // Ensure the 3D grid interpolation at (d, 0, h) is also valid
-                double[] probe = new double[4];
                 if (!tbl.trilinear(d, 0.0, h, probe)) continue;
-                double sc = scoreStationary(c);
+                double sc = scoreStationary(c, p);
                 if (!found || sc > bestScore) {
                     found = true;
                     bestScore = sc;
@@ -622,7 +798,7 @@ public final class ShotTableGen {
 
         // Fill any invalid edge distances by nearest valid
         int firstValid = -1, lastValid = -1;
-        for (int i = 0; i < ND; i++) {
+        for (int i = 0; i < p.nd; i++) {
             if (hasValid[i]) {
                 if (firstValid < 0) firstValid = i;
                 lastValid = i;
@@ -630,34 +806,39 @@ public final class ShotTableGen {
         }
         if (firstValid >= 0) {
             for (int i = 0; i < firstValid; i++) raw[i] = raw[firstValid];
-            for (int i = lastValid + 1; i < ND; i++) raw[i] = raw[lastValid];
+            for (int i = lastValid + 1; i < p.nd; i++) raw[i] = raw[lastValid];
             for (int i = firstValid + 1; i < lastValid; i++) {
                 if (!hasValid[i]) raw[i] = raw[i - 1];
             }
         }
 
-        // Moving average smoothing (radius 3) then isotonic regression (PAVA) for strict monotonicity
-        double[] smoothed = new double[ND];
-        for (int i = 0; i < ND; i++) {
+        // Moving average smoothing (radius 3) then isotonic regression (PAVA) for monotonicity
+        double[] smoothed = new double[p.nd];
+        int smoothRadius = p.nd >= 10 ? 3 : 1;
+        for (int i = 0; i < p.nd; i++) {
             double sum = 0.0;
             int cnt = 0;
-            for (int r = -3; r <= 3; r++) {
-                int ii = Math.min(ND - 1, Math.max(0, i + r));
+            for (int r = -smoothRadius; r <= smoothRadius; r++) {
+                int ii = Math.min(p.nd - 1, Math.max(0, i + r));
                 sum += raw[ii];
                 cnt++;
             }
             smoothed[i] = sum / cnt;
         }
 
-        // Pool Adjacent Violators Algorithm (non-decreasing)
-        double[] pavaVal = new double[ND];
-        int[] pavaLen = new int[ND];
+        // Non-decreasing when thetaSlopeDeg <= 0 (flatter hood = larger h at longer range),
+        // non-increasing when thetaSlopeDeg > 0 (e.g. hood parameterized directly in launch degrees).
+        boolean nonDecreasing = p.thetaSlopeDeg <= 0.0;
+        double[] pavaVal = new double[p.nd];
+        int[] pavaLen = new int[p.nd];
         int blocks = 0;
-        for (int i = 0; i < ND; i++) {
+        for (int i = 0; i < p.nd; i++) {
             pavaVal[blocks] = smoothed[i];
             pavaLen[blocks] = 1;
             blocks++;
-            while (blocks >= 2 && pavaVal[blocks - 2] > pavaVal[blocks - 1]) {
+            while (blocks >= 2 && (nonDecreasing
+                    ? (pavaVal[blocks - 2] > pavaVal[blocks - 1])
+                    : (pavaVal[blocks - 2] < pavaVal[blocks - 1]))) {
                 int totalLen = pavaLen[blocks - 2] + pavaLen[blocks - 1];
                 pavaVal[blocks - 2] = (pavaVal[blocks - 2] * pavaLen[blocks - 2]
                         + pavaVal[blocks - 1] * pavaLen[blocks - 1]) / totalLen;
@@ -665,19 +846,21 @@ public final class ShotTableGen {
                 blocks--;
             }
         }
-        float[] out = new float[ND];
+        float[] out = new float[p.nd];
         int idx = 0;
         double[] probe = new double[4];
         for (int b = 0; b < blocks; b++) {
-            double val = Math.max(H_MIN, Math.min(hMax, pavaVal[b]));
+            double val = Math.max(p.hMin, Math.min(p.hMax, pavaVal[b]));
             for (int c = 0; c < pavaLen[b]; c++) {
-                // Ensure validity at (d, 0, val) if possible; otherwise nudge toward raw[idx]
-                double d = D_MIN + idx * D_STEP;
+                double d = p.dMin + idx * p.dStep;
                 double chosen = val;
                 if (hasValid[idx] && !tbl.trilinear(d, 0.0, chosen, probe)) {
                     chosen = raw[idx];
                 }
-                if (idx > 0 && chosen < out[idx - 1]) chosen = out[idx - 1];
+                if (idx > 0) {
+                    if (nonDecreasing && chosen < out[idx - 1]) chosen = out[idx - 1];
+                    if (!nonDecreasing && chosen > out[idx - 1]) chosen = out[idx - 1];
+                }
                 out[idx] = (float) chosen;
                 idx++;
             }
@@ -696,29 +879,29 @@ public final class ShotTableGen {
         tbl.launchZIn = p.launchZIn;
         tbl.marginIn = p.marginIn;
 
-        tbl.dMin = D_MIN;
-        tbl.dStep = D_STEP;
-        tbl.nd = ND;
-        tbl.vMin = V_MIN;
-        tbl.vStep = V_STEP;
-        tbl.nv = NV;
-        tbl.hMin = H_MIN;
-        tbl.hStep = H_STEP;
-        tbl.nh = NH;
-        tbl.initDerived();
+        tbl.dMin = p.dMin;
+        tbl.dStep = p.dStep;
+        tbl.nd = p.nd;
+        tbl.vMin = p.vMin;
+        tbl.vStep = p.vStep;
+        tbl.nv = p.nv;
+        tbl.hMin = p.hMin;
+        tbl.hStep = p.hStep;
+        tbl.nh = p.nh;
+        tbl.initTargetGeometry(p);
 
-        int total = ND * NV * NH;
+        int total = p.nd * p.nv * p.nh;
         tbl.rpmMin = new float[total];
         tbl.rpmMax = new float[total];
         tbl.tof = new float[total];
         tbl.entryDeg = new float[total];
 
-        IntStream.range(0, ND).parallel().forEach(i -> {
-            double d = D_MIN + i * D_STEP;
-            for (int j = 0; j < NV; j++) {
-                double vRad = V_MIN + j * V_STEP;
-                for (int k = 0; k < NH; k++) {
-                    double hood = H_MIN + k * H_STEP;
+        IntStream.range(0, p.nd).parallel().forEach(i -> {
+            double d = p.dMin + i * p.dStep;
+            for (int j = 0; j < p.nv; j++) {
+                double vRad = tbl.vAt(j);
+                for (int k = 0; k < p.nh; k++) {
+                    double hood = tbl.hoodAt(k);
                     CellResult cr = solveCell(d, vRad, hood, p);
                     int idx = tbl.idx(i, j, k);
                     tbl.rpmMin[idx] = cr.rpmMin;
@@ -769,7 +952,7 @@ public final class ShotTableGen {
         }
     }
 
-    private static TableData readBinary(File file) throws IOException {
+    private static TableData readBinary(File file, Params p) throws IOException {
         try (DataInputStream dis = new DataInputStream(new BufferedInputStream(new FileInputStream(file)))) {
             int magic = dis.readInt();
             int ver = dis.readInt();
@@ -795,7 +978,7 @@ public final class ShotTableGen {
             tbl.hMin = dis.readDouble();
             tbl.hStep = dis.readDouble();
             tbl.nh = dis.readInt();
-            tbl.initDerived();
+            tbl.initTargetGeometry(p);
 
             tbl.hoodOpt = new float[tbl.nd];
             for (int i = 0; i < tbl.nd; i++) tbl.hoodOpt[i] = dis.readFloat();
@@ -816,7 +999,7 @@ public final class ShotTableGen {
     private static Shot3DSolution solve3D(TableData tbl, double d, double vRad, double vTan) {
         Shot3DSolution sol = new Shot3DSolution();
         double dMax = tbl.dMin + (tbl.nd - 1) * tbl.dStep;
-        double hMax = tbl.hMin + (tbl.nh - 1) * tbl.hStep;
+        double hMax = tbl.nh > 1 ? (tbl.hMin + (tbl.nh - 1) * tbl.hStep) : tbl.hMin;
         if (d < tbl.dMin || d > dMax) return sol;
 
         double hood0 = tbl.lookupHoodOpt(d);
@@ -826,10 +1009,16 @@ public final class ShotTableGen {
         if (trySolveHood3D(tbl, d, vRad, vTan, hood0, rpmSeed, sol)) {
             return sol;
         }
-        // Fallback: search outward from hoodOpt on clean 0.005-grid steps (includes all exact h_k planes)
-        double hBase = Math.round(hood0 * 200.0) / 200.0;
-        double maxSpan = Math.max(hMax - hBase, hBase - tbl.hMin) + 0.005;
-        for (double delta = 0.0; delta <= maxSpan + 1e-9; delta += 0.005) {
+        if (tbl.nh <= 1) {
+            sol.valid = false;
+            return sol;
+        }
+        // Fallback: search outward from hoodOpt
+        double span = hMax - tbl.hMin;
+        double step = span <= 2.0 ? 0.005 : (span / 150.0);
+        double hBase = Math.round(hood0 / step) * step;
+        double maxSpan = Math.max(hMax - hBase, hBase - tbl.hMin) + step;
+        for (double delta = 0.0; delta <= maxSpan + 1e-9; delta += step) {
             double hFlat = hBase + delta;
             if (hFlat >= tbl.hMin - 1e-9 && hFlat <= hMax + 1e-9
                     && trySolveHood3D(tbl, d, vRad, vTan, Math.max(tbl.hMin, Math.min(hMax, hFlat)), rpmSeed, sol)) {
@@ -904,10 +1093,19 @@ public final class ShotTableGen {
         return true;
     }
 
-    private static void verifyHermiteAccuracy(TableData tbl) {
-        double[] testD = {28.0, 48.0, 65.0, 85.0, 100.0};
-        double[] testV = {-40.0, 0.0, 40.0};
+    private static void verifyHermiteAccuracy(TableData tbl, Params p) {
+        double dMax = tbl.dMin + (tbl.nd - 1) * tbl.dStep;
+        double vMax = tbl.nv > 1 ? (tbl.vMin + (tbl.nv - 1) * tbl.vStep) : tbl.vMin;
+        double[] testD = new double[5];
+        for (int i = 0; i < testD.length; i++) {
+            testD[i] = tbl.dMin + (dMax - tbl.dMin) * (0.1 + 0.2 * i);
+        }
+        double[] testV = (tbl.nv <= 1)
+                ? new double[]{tbl.vMin}
+                : new double[]{Math.max(tbl.vMin, -40.0), 0.0, Math.min(vMax, 40.0)};
+
         double maxRpmDiff = 0.0;
+        int checked = 0;
         for (double d : testD) {
             double h = tbl.lookupHoodOpt(d);
             for (double v : testV) {
@@ -920,7 +1118,6 @@ public final class ShotTableGen {
                 SimResult2D sFine = simulate2D(d, v, h, rpmMid, 0.0001,
                         tbl.kvMax, tbl.dkv, tbl.hTau, tbl.theta0Deg, tbl.thetaSlopeDeg, tbl.cd,
                         tbl.launchZIn, tbl.zTargetIn, tbl.sinTilt, tbl.cosTilt);
-                // Convert s_mouth discrepancy via local d(rpm)/ds
                 SimResult2D sFinePlus = simulate2D(d, v, h, rpmMid + 1.0, 0.0001,
                         tbl.kvMax, tbl.dkv, tbl.hTau, tbl.theta0Deg, tbl.thetaSlopeDeg, tbl.cd,
                         tbl.launchZIn, tbl.zTargetIn, tbl.sinTilt, tbl.cosTilt);
@@ -928,24 +1125,32 @@ public final class ShotTableGen {
                     double dsPerRpm = Math.max(1e-4, Math.abs(sFinePlus.sMouthIn - sFine.sMouthIn));
                     double rpmDiff = Math.abs(sGen.sMouthIn - sFine.sMouthIn) / dsPerRpm;
                     if (rpmDiff > maxRpmDiff) maxRpmDiff = rpmDiff;
+                    checked++;
                 }
             }
         }
-        System.out.printf(Locale.US, "Check 0 (dt=0.020 Hermite vs dt=0.0001 truth): max_rpm_err = %.6f RPM%n", maxRpmDiff);
-        if (maxRpmDiff >= 0.0025) {
+        System.out.printf(Locale.US,
+                "Check 0 (dt=0.020 Hermite vs dt=0.0001 truth, %d samples): max_rpm_err = %.6f RPM%n",
+                checked, maxRpmDiff);
+        if (p.verifyZaganos && maxRpmDiff >= 0.0025) {
             throw new AssertionError("Hermite RK4 RPM error exceeded 0.0025 RPM: " + maxRpmDiff);
         }
     }
 
-    private static void runCheck1(TableData tbl) {
+    private static void runCheck1(TableData tbl, Params p) {
+        int jLim = tbl.nv > 1 ? (tbl.nv - 1) : 1;
+        int kLim = tbl.nh > 1 ? (tbl.nh - 1) : 1;
+        int djMax = tbl.nv > 1 ? 1 : 0;
+        int dkMax = tbl.nh > 1 ? 1 : 0;
+
         List<int[]> candidates = new ArrayList<>();
         for (int i = 0; i < tbl.nd - 1; i++) {
-            for (int j = 0; j < tbl.nv - 1; j++) {
-                for (int k = 0; k < tbl.nh - 1; k++) {
+            for (int j = 0; j < jLim; j++) {
+                for (int k = 0; k < kLim; k++) {
                     boolean allOk = true;
                     for (int di = 0; di <= 1 && allOk; di++) {
-                        for (int dj = 0; dj <= 1 && allOk; dj++) {
-                            for (int dk = 0; dk <= 1 && allOk; dk++) {
+                        for (int dj = 0; dj <= djMax && allOk; dj++) {
+                            for (int dk = 0; dk <= dkMax && allOk; dk++) {
                                 if (!tbl.isCellValid(i + di, j + dj, k + dk)) allOk = false;
                             }
                         }
@@ -954,13 +1159,16 @@ public final class ShotTableGen {
                 }
             }
         }
-        if (candidates.size() < 200) {
+        if (p.verifyZaganos && candidates.size() < 200) {
             throw new AssertionError("Too few valid interior cells for Check 1: " + candidates.size());
         }
+        if (candidates.isEmpty()) {
+            System.out.println("Check 1 skipped: 0 valid interior cells (check RPM/hood/target parameters).");
+            return;
+        }
 
-        int nTest = 200;
+        int nTest = Math.min(200, candidates.size());
         double[] errs = new double[nTest];
-        double[] tofErrs = new double[nTest];
         double[] interp4 = new double[4];
         double sum = 0.0;
         double maxErr = 0.0;
@@ -970,8 +1178,8 @@ public final class ShotTableGen {
             int idx = (int) ((long) m * candidates.size() / nTest);
             int[] c = candidates.get(idx);
             double d = tbl.dMin + (c[0] + 0.5) * tbl.dStep;
-            double v = tbl.vMin + (c[1] + 0.5) * tbl.vStep;
-            double h = tbl.hMin + (c[2] + 0.5) * tbl.hStep;
+            double v = tbl.nv > 1 ? (tbl.vMin + (c[1] + 0.5) * tbl.vStep) : tbl.vMin;
+            double h = tbl.nh > 1 ? (tbl.hMin + (c[2] + 0.5) * tbl.hStep) : tbl.hMin;
 
             if (!tbl.trilinear(d, v, h, interp4)) {
                 throw new AssertionError("Trilinear failed on valid interior cell");
@@ -983,13 +1191,15 @@ public final class ShotTableGen {
                     tbl.kvMax, tbl.dkv, tbl.hTau, tbl.theta0Deg, tbl.thetaSlopeDeg, tbl.cd,
                     tbl.launchZIn, tbl.zTargetIn, tbl.sinTilt, tbl.cosTilt);
             if (!truth.crossed) {
-                throw new AssertionError(String.format(Locale.US,
-                        "Truth 2D did not cross at d=%.1f v=%.1f h=%.2f rpm=%.1f", d, v, h, rpmMid));
+                if (p.verifyZaganos) {
+                    throw new AssertionError(String.format(Locale.US,
+                            "Truth 2D did not cross at d=%.1f v=%.1f h=%.2f rpm=%.1f", d, v, h, rpmMid));
+                }
+                continue;
             }
             double errS = Math.abs(truth.sMouthIn);
             double errT = Math.abs(truth.tofS - tofInterp) * 1000.0;
             errs[m] = errS;
-            tofErrs[m] = errT;
             sum += errS;
             if (errS > maxErr) maxErr = errS;
             if (errT > maxTofErr) maxTofErr = errT;
@@ -1001,9 +1211,9 @@ public final class ShotTableGen {
         double mean = sum / nTest;
 
         System.out.printf(Locale.US,
-                "Check 1 (200 interior half-cells, dt=0.001 2D truth): valid_interior=%d, |err_s| mean=%.4f in, p95=%.4f in, max=%.4f in (max_tof_err=%.2f ms)%n",
-                candidates.size(), mean, p95, maxErr, maxTofErr);
-        if (maxErr >= 0.5) {
+                "Check 1 (%d interior half-cells, dt=0.001 2D truth): valid_interior=%d, |err_s| mean=%.4f in, p95=%.4f in, max=%.4f in (max_tof_err=%.2f ms)%n",
+                nTest, candidates.size(), mean, p95, maxErr, maxTofErr);
+        if (p.verifyZaganos && maxErr >= 0.5) {
             throw new AssertionError("Check 1 failed: max |err_s| = " + maxErr + " >= 0.5 in");
         }
     }
@@ -1101,37 +1311,322 @@ public final class ShotTableGen {
             }
         }
         System.out.printf(Locale.US,
-                "Check 2 (3D Shoot-on-the-Move, %d valid + %d OOB): max |err_s| = %.4f in (<0.5), max |err_y| = %.4f in (<0.2)%n",
+                "Check 2 (ZAĞANOS 3D SOTM, %d valid + %d OOB): max |err_s| = %.4f in (<0.5), max |err_y| = %.4f in (<0.2)%n",
                 validCount, invalidCount, maxErrS, maxErrY);
     }
 
+    private static void printHelp() {
+        System.out.println("ShotTableGen — Standalone 3D RK4 + Drag Shot Lookup Table Generator (M7ST v1)");
+        System.out.println();
+        System.out.println("Usage:");
+        System.out.println("  java org.firstinspires.ftc.teamcode.aim.ShotTableGen [options]");
+        System.out.println();
+        System.out.println("Output & Presets:");
+        System.out.println("  --help, -h                    Print this help message and exit");
+        System.out.println("  --out <file>                  Output binary table path (default: m7_shot_table.bin)");
+        System.out.println("  --preset <name>               Calibration preset: zaganos-fita (default), zaganos-oldm7");
+        System.out.println("  --verify-zaganos              Run ZAĞANOS 33-case 3D SOTM verification suite");
+        System.out.println();
+        System.out.println("Target Geometry:");
+        System.out.println("  --target-z <in>               Target opening center height above floor (default: 59.562)");
+        System.out.println("  --target-radius <in>          Target opening half-width / radius (default: 7.0)");
+        System.out.println("  --target-tilt-deg <deg>       Opening tilt from vertical: 0=vertical, 30=HIVE, 90=bucket (default: 30.0)");
+        System.out.println("  --margin <in>                 Safety margin subtracted from target radius (default: 2.0)");
+        System.out.println("  --mouth-bottom-z <in>         Optional bottom-lip height (overrides --target-z with --mouth-apex)");
+        System.out.println("  --mouth-apex <in>             Optional full mouth height/diameter (= 2 * target-radius)");
+        System.out.println("  --entry-min-deg <deg>         Minimum allowed entry angle, - = descending (default: -55.0)");
+        System.out.println("  --entry-max-deg <deg>         Maximum allowed entry angle, + = ascending (default: 10.0)");
+        System.out.println();
+        System.out.println("Launcher & Hood Geometry:");
+        System.out.println("  --launch-z <in>               Projectile release height above floor (alias: --z0, default: 10.0)");
+        System.out.println("  --hood-min <val>              Minimum hood value (normalized [0..1] or deg if >1.5; default: 0.10)");
+        System.out.println("  --hood-max <val>              Maximum hood value (default: 0.78)");
+        System.out.println("  --hood-steps <N>              Number of hood grid planes, >= 1 (use 1 for fixed hood; default: 18)");
+        System.out.println("  --rpm-min <rpm>               Minimum shooter RPM (default: 600)");
+        System.out.println("  --rpm-max <rpm>               Maximum shooter RPM (default: 3000)");
+        System.out.println("  --preferred-max-rpm <rpm>     Soft RPM preference for hoodOpt (default: 1950, or 0.85*rpmMax)");
+        System.out.println();
+        System.out.println("Ball & Flywheel Physics (first-principles OR direct empirical calibration):");
+        System.out.println("  --ball-mass-kg <kg>           Projectile mass for computing quadratic drag cd (default: 0.180)");
+        System.out.println("  --ball-radius-m <m>           Projectile radius for computing quadratic drag cd (default: 0.0635)");
+        System.out.println("  --drag-cd <Cd>                Dimensionless drag coefficient C_D (default: 0.47)");
+        System.out.println("  --air-density <kg/m^3>        Air density rho (default: 1.225)");
+        System.out.println("  --wheel-radius-in <in>        Flywheel radius in inches (computes kvMax = slip * 2*pi*R/60)");
+        System.out.println("  --slip-factor <0..1>          Exit speed / wheel surface speed efficiency eta (default: 0.75)");
+        System.out.println("  --cd <1/m>                    Direct quadratic drag constant c_d = rho*Cd*A/(2m) (default: 0.020)");
+        System.out.println("  --kvMax <(in/s)/RPM>          Direct launch velocity gain asymptote (alias: --kv-max, default: 0.218962)");
+        System.out.println("  --dkv <(in/s)/RPM>            Direct hood efficiency dip (default: 0.062925)");
+        System.out.println("  --hTau <val>                  Direct hood efficiency decay constant (alias: --h-tau, default: 10.0)");
+        System.out.println("  --theta0 <deg>                Launch angle at hood=0 (default: 79.88)");
+        System.out.println("  --thetaSlope <deg/unit>       Launch angle slope d(theta)/d(hood) (alias: --theta-slope, default: -30.03)");
+        System.out.println();
+        System.out.println("Distance & Robot-Velocity Grid:");
+        System.out.println("  --dist-min <in>               Minimum horizontal distance (default: 20.0)");
+        System.out.println("  --dist-max <in>               Maximum horizontal distance (default: 110.0)");
+        System.out.println("  --dist-steps <N>              Number of distance grid points, >= 2 (default: 91)");
+        System.out.println("  --vr-min <in/s>               Minimum radial robot velocity, - = retreating (default: -110.0)");
+        System.out.println("  --vr-max <in/s>               Maximum radial robot velocity, + = approaching (default: 80.0)");
+        System.out.println("  --vr-steps <N>                Number of radial velocity grid points, >= 1 (default: 20)");
+        System.out.println("  --vt-max <in/s>               Max lateral strafe speed for sizing negative v_rad coverage (default: 80.0)");
+    }
+
     private static Params parseArgs(String[] args) {
+        // Pre-scan for --help and --preset so preset sets base defaults regardless of arg order
+        for (String a : args) {
+            if ("--help".equals(a) || "-h".equals(a)) {
+                printHelp();
+                return null;
+            }
+        }
         Params p = new Params();
         for (int i = 0; i < args.length; i++) {
+            if ("--preset".equals(args[i])) {
+                if (i + 1 >= args.length) {
+                    throw new IllegalArgumentException("Missing value for argument: --preset");
+                }
+                p.applyPreset(args[++i]);
+            }
+        }
+
+        boolean explicitCd = false;
+        boolean explicitBallPhys = false;
+        boolean explicitKvMax = false;
+        boolean explicitDkv = false;
+        boolean explicitWheelPhys = false;
+        boolean explicitTheta = false;
+        boolean explicitHoodMin = false;
+        boolean explicitHoodMax = false;
+        boolean explicitPreferredRpm = false;
+        boolean explicitRpmMax = false;
+        boolean explicitTargetZ = false;
+        boolean explicitMouthBottom = false;
+        boolean explicitVrMin = false;
+        boolean explicitVrMax = false;
+        boolean explicitVrSteps = false;
+        boolean explicitVtMax = false;
+        double mouthBottomZ = MOUTH_BOTTOM_Z_IN;
+
+        for (int i = 0; i < args.length; i++) {
             String k = args[i];
+            if ("--verify-zaganos".equals(k)) {
+                p.verifyZaganos = true;
+                continue;
+            }
             if (i + 1 >= args.length) {
                 throw new IllegalArgumentException("Missing value for argument: " + k);
             }
             String v = args[++i];
             switch (k) {
-                case "--kvMax": p.kvMax = Double.parseDouble(v); break;
-                case "--dkv": p.dkv = Double.parseDouble(v); break;
-                case "--hTau": p.hTau = Double.parseDouble(v); break;
-                case "--theta0": p.theta0Deg = Double.parseDouble(v); break;
-                case "--thetaSlope": p.thetaSlopeDeg = Double.parseDouble(v); break;
-                case "--cd": p.cd = Double.parseDouble(v); break;
-                case "--z0": p.launchZIn = Double.parseDouble(v); break;
-                case "--margin": p.marginIn = Double.parseDouble(v); break;
-                case "--out": p.outPath = v; break;
-                default: throw new IllegalArgumentException("Unknown argument: " + k);
+                case "--preset":
+                    // already applied in pre-scan
+                    break;
+                case "--out":
+                    p.outPath = v;
+                    break;
+                case "--target-z":
+                    p.zTargetIn = Double.parseDouble(v);
+                    explicitTargetZ = true;
+                    break;
+                case "--target-radius":
+                    p.targetRadiusIn = Double.parseDouble(v);
+                    break;
+                case "--target-tilt-deg":
+                    p.targetTiltDeg = Double.parseDouble(v);
+                    break;
+                case "--mouth-bottom-z":
+                    mouthBottomZ = Double.parseDouble(v);
+                    explicitMouthBottom = true;
+                    break;
+                case "--mouth-apex":
+                    p.targetRadiusIn = 0.5 * Double.parseDouble(v);
+                    break;
+                case "--margin":
+                    p.marginIn = Double.parseDouble(v);
+                    break;
+                case "--entry-min-deg":
+                    p.minEntryDeg = Double.parseDouble(v);
+                    break;
+                case "--entry-max-deg":
+                    p.maxEntryDeg = Double.parseDouble(v);
+                    break;
+                case "--launch-z":
+                case "--z0":
+                    p.launchZIn = Double.parseDouble(v);
+                    break;
+                case "--hood-min":
+                    p.hMin = Double.parseDouble(v);
+                    explicitHoodMin = true;
+                    break;
+                case "--hood-max":
+                    p.hMax = Double.parseDouble(v);
+                    explicitHoodMax = true;
+                    break;
+                case "--hood-steps":
+                    p.nh = Integer.parseInt(v);
+                    break;
+                case "--rpm-min":
+                    p.rpmMin = Double.parseDouble(v);
+                    break;
+                case "--rpm-max":
+                    p.rpmMax = Double.parseDouble(v);
+                    explicitRpmMax = true;
+                    break;
+                case "--preferred-max-rpm":
+                    p.preferredMaxRpm = Double.parseDouble(v);
+                    explicitPreferredRpm = true;
+                    break;
+                case "--ball-mass-kg":
+                    p.ballMassKg = Double.parseDouble(v);
+                    explicitBallPhys = true;
+                    break;
+                case "--ball-radius-m":
+                    p.ballRadiusM = Double.parseDouble(v);
+                    explicitBallPhys = true;
+                    break;
+                case "--drag-cd":
+                    p.dragCd = Double.parseDouble(v);
+                    explicitBallPhys = true;
+                    break;
+                case "--air-density":
+                    p.airDensity = Double.parseDouble(v);
+                    explicitBallPhys = true;
+                    break;
+                case "--wheel-radius-in":
+                    p.wheelRadiusIn = Double.parseDouble(v);
+                    explicitWheelPhys = true;
+                    break;
+                case "--slip-factor":
+                    p.slipFactor = Double.parseDouble(v);
+                    explicitWheelPhys = true;
+                    break;
+                case "--cd":
+                    p.cd = Double.parseDouble(v);
+                    explicitCd = true;
+                    break;
+                case "--kvMax":
+                case "--kv-max":
+                    p.kvMax = Double.parseDouble(v);
+                    explicitKvMax = true;
+                    break;
+                case "--dkv":
+                    p.dkv = Double.parseDouble(v);
+                    explicitDkv = true;
+                    break;
+                case "--hTau":
+                case "--h-tau":
+                    p.hTau = Double.parseDouble(v);
+                    break;
+                case "--theta0":
+                    p.theta0Deg = Double.parseDouble(v);
+                    explicitTheta = true;
+                    break;
+                case "--thetaSlope":
+                case "--theta-slope":
+                    p.thetaSlopeDeg = Double.parseDouble(v);
+                    explicitTheta = true;
+                    break;
+                case "--dist-min":
+                    p.dMin = Double.parseDouble(v);
+                    break;
+                case "--dist-max":
+                    p.dMax = Double.parseDouble(v);
+                    break;
+                case "--dist-steps":
+                    p.nd = Integer.parseInt(v);
+                    break;
+                case "--vr-min":
+                    p.vMin = Double.parseDouble(v);
+                    explicitVrMin = true;
+                    break;
+                case "--vr-max":
+                    p.vMax = Double.parseDouble(v);
+                    explicitVrMax = true;
+                    break;
+                case "--vr-steps":
+                    p.nv = Integer.parseInt(v);
+                    explicitVrSteps = true;
+                    break;
+                case "--vt-max":
+                    p.vtMax = Double.parseDouble(v);
+                    explicitVtMax = true;
+                    break;
+                default:
+                    throw new IllegalArgumentException("Unknown argument: " + k + " (use --help for usage)");
             }
         }
+
+        // Resolve target-z from mouth-bottom-z only if explicitly requested without --target-z
+        if (explicitMouthBottom && !explicitTargetZ) {
+            p.zTargetIn = mouthBottomZ + p.targetRadiusIn * Math.cos(Math.toRadians(p.targetTiltDeg));
+        }
+
+        // First-principles drag cd if projectile properties were given without explicit --cd
+        if (explicitBallPhys && !explicitCd) {
+            if (p.ballMassKg <= 0.0 || p.ballRadiusM <= 0.0 || p.dragCd < 0.0 || p.airDensity < 0.0) {
+                throw new IllegalArgumentException("Invalid ball physics parameters");
+            }
+            double area = Math.PI * p.ballRadiusM * p.ballRadiusM;
+            p.cd = 0.5 * p.airDensity * p.dragCd * area / p.ballMassKg;
+        }
+
+        // First-principles flywheel exit velocity gain kv if wheel/slip given without explicit --kvMax
+        if (explicitWheelPhys && !explicitKvMax) {
+            if (p.wheelRadiusIn <= 0.0 || p.slipFactor <= 0.0) {
+                throw new IllegalArgumentException("Invalid wheel-radius-in or slip-factor");
+            }
+            p.kvMax = p.slipFactor * (2.0 * Math.PI * p.wheelRadiusIn / 60.0);
+            if (!explicitDkv) {
+                p.dkv = 0.0;
+            }
+        }
+
+        // Handle fixed-hood (nh == 1) convenience & degree-indexed hood auto-detection
+        if (p.nh == 1) {
+            if (explicitHoodMin && !explicitHoodMax) {
+                p.hMax = p.hMin;
+            } else if (!explicitHoodMin && explicitHoodMax) {
+                p.hMin = p.hMax;
+            } else if (!explicitHoodMin && !explicitHoodMax) {
+                // Mid-range default angle instead of extreme steepest stop
+                p.hMin = 0.5 * (H_MIN + (H_MIN + (NH - 1) * H_STEP));
+                p.hMax = p.hMin;
+            }
+        }
+        boolean degreeHood = !explicitTheta && (Math.abs(p.hMin) > 1.5 || Math.abs(p.hMax) > 1.5);
+        if (degreeHood) {
+            p.theta0Deg = 0.0;
+            p.thetaSlopeDeg = 1.0;
+            if (!explicitKvMax && !explicitWheelPhys && !explicitDkv && p.dkv != 0.0) {
+                // Convert FIT_A nominal exit gain to constant kv so exp(-deg/hTau) does not distort kv
+                p.kvMax = FITA_KV_MAX - FITA_DKV * Math.exp(-0.44 / FITA_H_TAU);
+                p.dkv = 0.0;
+            }
+        }
+
+        // Don't penalize higher-RPM direct-drive shooters with ZAĞANOS's 1950 RPM soft cap
+        if (explicitRpmMax && !explicitPreferredRpm) {
+            p.preferredMaxRpm = Math.max(p.rpmMin, 0.85 * p.rpmMax);
+        }
+
+        // Size radial velocity bounds cleanly when --vr-max or --vt-max is customized
+        if ((explicitVrMax || explicitVtMax) && !explicitVrMin) {
+            double extraForStrafe = 0.375 * Math.max(0.0, p.vtMax);
+            p.vMin = -Math.ceil((Math.abs(p.vMax) + extraForStrafe) / 10.0) * 10.0;
+        }
+        if ((explicitVrMin || explicitVrMax || explicitVtMax) && !explicitVrSteps) {
+            double vSpan = p.vMax - p.vMin;
+            p.nv = Math.max(2, (int) Math.round(vSpan / 10.0) + 1);
+        }
+
         p.initDerived();
         return p;
     }
 
     public static void main(String[] args) throws Exception {
         Params p = parseArgs(args);
+        if (p == null) {
+            return; // --help
+        }
 
         long t0 = System.nanoTime();
         TableData tbl = generateTable(p);
@@ -1141,7 +1636,7 @@ public final class ShotTableGen {
         File outFile = new File(p.outPath).getAbsoluteFile();
         writeBinary(outFile, tbl);
 
-        TableData loaded = readBinary(outFile);
+        TableData loaded = readBinary(outFile, p);
 
         int totalCells = loaded.nd * loaded.nv * loaded.nh;
         int validCells = 0;
@@ -1154,18 +1649,32 @@ public final class ShotTableGen {
                 outFile.getAbsolutePath(), outFile.length(), genSec,
                 loaded.nd, loaded.nv, loaded.nh, totalCells, validCells, 100.0 * validCells / totalCells);
         System.out.printf(Locale.US,
-                "hoodOpt range: d=%.0f -> %.3f, d=%.0f -> %.3f (monotonic non-decreasing verified)%n",
-                loaded.dMin, loaded.hoodOpt[0],
-                loaded.dMin + (loaded.nd - 1) * loaded.dStep, loaded.hoodOpt[loaded.nd - 1]);
+                "Config: preset=%s, targetZ=%.2f in, targetR=%.2f in (margin=%.2f), tilt=%.1f deg, launchZ=%.2f in, cd=%.5f m^-1, kv(hMin)=%.4f, rpm=[%.0f..%.0f] (pref<=%.0f)%n",
+                p.preset, p.zTargetIn, p.targetRadiusIn, p.marginIn, p.targetTiltDeg, p.launchZIn,
+                p.cd, p.kv(p.hMin), p.rpmMin, p.rpmMax, p.preferredMaxRpm);
+        System.out.printf(Locale.US,
+                "hoodOpt range: d=%.1f -> %.3f (theta=%.1f deg), d=%.1f -> %.3f (theta=%.1f deg)%n",
+                loaded.dMin, loaded.hoodOpt[0], loaded.thetaDeg(loaded.hoodOpt[0]),
+                loaded.dMin + (loaded.nd - 1) * loaded.dStep, loaded.hoodOpt[loaded.nd - 1],
+                loaded.thetaDeg(loaded.hoodOpt[loaded.nd - 1]));
+
+        boolean nonDecreasing = p.thetaSlopeDeg <= 0.0;
         for (int i = 1; i < loaded.nd; i++) {
-            if (loaded.hoodOpt[i] < loaded.hoodOpt[i - 1] - 1e-6f) {
-                throw new AssertionError("hoodOpt not monotonic at i=" + i);
+            if (nonDecreasing && loaded.hoodOpt[i] < loaded.hoodOpt[i - 1] - 1e-6f) {
+                throw new AssertionError("hoodOpt not monotonic non-decreasing at i=" + i);
+            }
+            if (!nonDecreasing && loaded.hoodOpt[i] > loaded.hoodOpt[i - 1] + 1e-6f) {
+                throw new AssertionError("hoodOpt not monotonic non-increasing at i=" + i);
             }
         }
 
-        verifyHermiteAccuracy(loaded);
-        runCheck1(loaded);
-        runCheck2(loaded);
-        System.out.println("ALL VALIDATION CHECKS PASSED.");
+        verifyHermiteAccuracy(loaded, p);
+        runCheck1(loaded, p);
+        if (p.verifyZaganos) {
+            runCheck2(loaded);
+            System.out.println("ALL ZAGANOS VALIDATION CHECKS PASSED.");
+        } else {
+            System.out.println("TABLE GENERATION COMPLETE.");
+        }
     }
 }

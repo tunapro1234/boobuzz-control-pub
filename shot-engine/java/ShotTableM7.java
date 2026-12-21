@@ -6,33 +6,53 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Runtime O(1) M7 3D shot lookup table loader and Shoot-on-the-Move (SOTM) solver.
+ * Standalone, zero-dependency Java 8 runtime O(1) M7 3D shot lookup table loader and
+ * Shoot-on-the-Move (SOTM) solver.
  *
- * Grid axes:
- *   d     in [dMin .. dMax], step dStep (in)
- *   v_rad in [vMin .. vMax], step vStep (in/s, + = toward goal)
- *   hood  in [hMin .. hMax], step hStep (normalized 0..1)
+ * <p>Grid axes:
+ * <ul>
+ *   <li>{@code d} in {@code [dMin .. dMax]}, step {@code dStep} (inches)</li>
+ *   <li>{@code v_rad} in {@code [vMin .. vMax]}, step {@code vStep} (in/s, + = toward goal)</li>
+ *   <li>{@code hood} in {@code [hMin .. hMax]}, step {@code hStep} (normalized or degrees; {@code nh >= 1} supports fixed-hood shooters)</li>
+ * </ul>
  *
- * Hot-path lookups allocate zero objects when given a reusable {@link Result}.
+ * <p>Quick FTC drop-in usage:
+ * <pre>{@code
+ * // From TeamCode/src/main/resources/m7_shot_table.bin:
+ * ShotTableM7 table = ShotTableM7.loadFromResource();
+ *
+ * // Or from Android assets (TeamCode/src/main/assets/m7_shot_table.bin):
+ * ShotTableM7 table = ShotTableM7.load(hardwareMap.appContext.getAssets().open("m7_shot_table.bin"));
+ *
+ * // Or from Control Hub storage (/sdcard/FIRST/m7_shot_table.bin):
+ * ShotTableM7 table = ShotTableM7.loadFromFile(new File("/sdcard/FIRST/m7_shot_table.bin"));
+ *
+ * // Zero-allocation hot-path lookup inside OpMode loop:
+ * ShotTableM7.Result shot = new ShotTableM7.Result();
+ * if (table.solveMoving(distIn, vRadInS, vTanInS, 0.0, 0.0, shot)) {
+ *     double targetRpm = shot.rpm;
+ *     double targetHood = shot.hood;
+ *     double leadDeg = shot.leadYawDeg;
+ * }
+ * }</pre>
+ *
+ * <p>Hot-path lookups allocate zero objects when given a reusable {@link Result}.
  */
 public final class ShotTableM7 {
-    private ShotTableM7() { }
-
     public static final int MAGIC = 0x4D375354; // "M7ST"
     public static final int VERSION = 1;
-    public static final String RESOURCE_PATH = "/m7_shot_table.bin";
+    public static final String DEFAULT_RESOURCE_PATH = "/m7_shot_table.bin";
+    public static final String RESOURCE_PATH = DEFAULT_RESOURCE_PATH;
 
     private static final double MAX_AIM_BIAS = 0.85;
     private static final double MAX_TAN_RATIO = 0.75;
     private static final double CORNER_WEIGHT_EPS = 1e-5;
-    private static final double FALLBACK_HOOD_STEP = 0.005;
+    private static final double FALLBACK_HOOD_STEP_NORM = 0.005;
     private static final int MAX_SOLVE_ITERS = 4;
     private static final double CONVERGE_RPM_TOL = 2.0;
-    private static final double MAX_RPM = org.firstinspires.ftc.teamcode.config.RobotConstants.SHOOTER_MAX_RPM;
+    private static final double FALLBACK_MAX_RPM = 6000.0;
 
     /** Reusable zero-allocation result struct for stationary and moving solves. */
     public static final class Result {
@@ -108,6 +128,9 @@ public final class ShotTableM7 {
 
         final double minStatDistIn;
         final double maxStatDistIn;
+        final double tableMaxRpm;
+        final double maxKvCosTheta;
+        final double fallbackHoodStep;
 
         TableData(double kvMax, double dkv, double hTau, double theta0Deg, double thetaSlopeDeg,
                   double cd, double launchZIn, double marginIn,
@@ -130,16 +153,45 @@ public final class ShotTableM7 {
             this.vMin = vMin;
             this.vStep = vStep;
             this.nv = nv;
-            this.vMax = vMin + (nv - 1) * vStep;
+            this.vMax = nv > 1 ? (vMin + (nv - 1) * vStep) : vMin;
             this.hMin = hMin;
             this.hStep = hStep;
             this.nh = nh;
-            this.hMax = hMin + (nh - 1) * hStep;
+            this.hMax = nh > 1 ? (hMin + (nh - 1) * hStep) : hMin;
             this.hoodOpt = hoodOpt;
             this.rpmMin = rpmMin;
             this.rpmMax = rpmMax;
             this.tof = tof;
             this.entryDeg = entryDeg;
+
+            double maxR = 0.0;
+            for (int i = 0; i < rpmMax.length; i++) {
+                float r = rpmMax[i];
+                if (Float.isFinite(r) && r > maxR) {
+                    maxR = r;
+                }
+            }
+            this.tableMaxRpm = maxR > 0.0 ? maxR : FALLBACK_MAX_RPM;
+
+            double maxProd = 0.0;
+            for (int k = 0; k < nh; k++) {
+                double h = hoodAt(k);
+                double cosTh = Math.cos(Math.toRadians(thetaDeg(h)));
+                double prod = kv(h) * Math.max(0.0, cosTh);
+                if (Double.isFinite(prod) && prod > maxProd) {
+                    maxProd = prod;
+                }
+            }
+            this.maxKvCosTheta = maxProd;
+
+            double hSpan = this.hMax - this.hMin;
+            if (nh <= 1 || hSpan <= 0.0) {
+                this.fallbackHoodStep = 0.0;
+            } else if (hSpan <= 2.0) {
+                this.fallbackHoodStep = FALLBACK_HOOD_STEP_NORM;
+            } else {
+                this.fallbackHoodStep = hSpan / 150.0;
+            }
 
             double minD = Double.NaN;
             double maxD = Double.NaN;
@@ -155,15 +207,19 @@ public final class ShotTableM7 {
             this.maxStatDistIn = Double.isNaN(maxD) ? dMax : maxD;
         }
 
+        double hoodAt(int k) {
+            return nh > 1 ? (hMin + k * hStep) : hMin;
+        }
+
         private boolean hasAnyValidStationaryHood(double d, double[] tmp) {
             for (int k = 0; k < nh; k++) {
-                double h = hMin + k * hStep;
-                if (trilinear(d, 0.0, h, tmp)) return true;
+                if (trilinear(d, 0.0, hoodAt(k), tmp)) return true;
             }
             return false;
         }
 
         double kv(double h) {
+            if (dkv == 0.0) return kvMax;
             return kvMax - dkv * Math.exp(-h / hTau);
         }
 
@@ -176,6 +232,7 @@ public final class ShotTableM7 {
         }
 
         double lookupHoodOpt(double d) {
+            if (nh <= 1) return hMin;
             if (d <= dMin) return hoodOpt[0];
             if (d >= dMax) return hoodOpt[nd - 1];
             double u = (d - dMin) / dStep;
@@ -188,20 +245,53 @@ public final class ShotTableM7 {
             if (!Double.isFinite(d) || !Double.isFinite(vRad) || !Double.isFinite(hood)) {
                 return false;
             }
-            if (d < dMin || d > dMax || vRad < vMin || vRad > vMax || hood < hMin || hood > hMax) {
+            if (d < dMin || d > dMax) {
                 return false;
             }
+
+            final int j0;
+            final double fv;
+            final int djMax;
+            if (nv <= 1) {
+                if (Math.abs(vRad - vMin) > 1e-4) return false;
+                j0 = 0;
+                fv = 0.0;
+                djMax = 0;
+            } else {
+                if (vRad < vMin || vRad > vMax) return false;
+                double uv = (vRad - vMin) / vStep;
+                j0 = Math.min(nv - 2, Math.max(0, (int) Math.floor(uv)));
+                fv = uv - j0;
+                djMax = 1;
+            }
+
+            final double hc;
+            final int k0;
+            final double fh;
+            final int dkMax;
+            if (nh <= 1) {
+                if (Math.abs(hood - hMin) > 1e-4) return false;
+                hc = hMin;
+                k0 = 0;
+                fh = 0.0;
+                dkMax = 0;
+            } else {
+                if (hood < hMin - 1e-6 || hood > hMax + 1e-6) return false;
+                hc = Math.max(hMin, Math.min(hMax, hood));
+                double uh = (hc - hMin) / hStep;
+                k0 = Math.min(nh - 2, Math.max(0, (int) Math.floor(uh)));
+                fh = uh - k0;
+                dkMax = 1;
+            }
+
             double ud = (d - dMin) / dStep;
-            double uv = (vRad - vMin) / vStep;
-            double uh = (hood - hMin) / hStep;
-
             int i0 = Math.min(nd - 2, Math.max(0, (int) Math.floor(ud)));
-            int j0 = Math.min(nv - 2, Math.max(0, (int) Math.floor(uv)));
-            int k0 = Math.min(nh - 2, Math.max(0, (int) Math.floor(uh)));
-
             double fd = ud - i0;
-            double fv = uv - j0;
-            double fh = uh - k0;
+
+            double kvQ = kv(hc);
+            if (!Double.isFinite(kvQ) || kvQ <= 1e-9) {
+                return false;
+            }
 
             double rMin = 0.0;
             double rMax = 0.0;
@@ -212,11 +302,12 @@ public final class ShotTableM7 {
             for (int di = 0; di <= 1; di++) {
                 double wd = di == 0 ? (1.0 - fd) : fd;
                 if (wd <= CORNER_WEIGHT_EPS) continue;
-                for (int dj = 0; dj <= 1; dj++) {
-                    double wdv = wd * (dj == 0 ? (1.0 - fv) : fv);
+                for (int dj = 0; dj <= djMax; dj++) {
+                    double fvW = djMax == 0 ? 1.0 : (dj == 0 ? (1.0 - fv) : fv);
+                    double wdv = wd * fvW;
                     if (wdv <= CORNER_WEIGHT_EPS) continue;
-                    for (int dk = 0; dk <= 1; dk++) {
-                        double fhW = dk == 0 ? (1.0 - fh) : fh;
+                    for (int dk = 0; dk <= dkMax; dk++) {
+                        double fhW = dkMax == 0 ? 1.0 : (dk == 0 ? (1.0 - fh) : fh);
                         if (fhW <= CORNER_WEIGHT_EPS) continue;
                         int id = idx(i0 + di, j0 + dj, k0 + dk);
                         float a = rpmMin[id];
@@ -227,7 +318,7 @@ public final class ShotTableM7 {
                             return false;
                         }
                         // Interpolate launch speed v0 = kv(h) * rpm so hood-dependent efficiency stays linear
-                        double kvCorner = kv(hMin + (k0 + dk) * hStep);
+                        double kvCorner = kv(hoodAt(k0 + dk));
                         double w = wdv * fhW;
                         rMin += w * (a * kvCorner);
                         rMax += w * (b * kvCorner);
@@ -238,7 +329,7 @@ public final class ShotTableM7 {
                 }
             }
             if (wSum <= 0.0) return false;
-            double invKvQ = 1.0 / (kv(hood) * wSum);
+            double invKvQ = 1.0 / (kvQ * wSum);
             out4[0] = rMin * invKvQ;
             out4[1] = rMax * invKvQ;
             out4[2] = tVal / wSum;
@@ -247,133 +338,80 @@ public final class ShotTableM7 {
         }
     }
 
-    private static volatile TableData table;
-    private static volatile boolean loadFailed = false;
+    private final TableData table;
+    private volatile double maxRpm;
 
-    private static final AtomicBoolean rebuilding = new AtomicBoolean(false);
-    private static final AtomicInteger rebuildSeqCounter = new AtomicInteger(0);
-    private static volatile long lastRebuildMsVal = -1L;
-    private static volatile String lastRebuildErrorVal = null;
+    ShotTableM7(TableData table) {
+        this(table, Double.NaN);
+    }
+
+    ShotTableM7(TableData table, double maxRpm) {
+        if (table == null) {
+            throw new IllegalArgumentException("table must not be null");
+        }
+        this.table = table;
+        this.maxRpm = (Double.isFinite(maxRpm) && maxRpm > 0.0) ? maxRpm : table.tableMaxRpm;
+    }
 
     /**
-     * Captures live physics & target-mouth tunables on the calling thread and rebuilds the M7 3D
-     * table on a single low-priority daemon thread ({@code "m7-rebuild"}). Existing lookups stay
-     * active and lock-free until the new table swaps in atomically.
-     *
-     * @return true if a rebuild was started, false if one is already running.
+     * Loads a binary M7 shot table from any {@link InputStream} and closes the stream.
+     * Works directly with Android FTC assets:
+     * {@code ShotTableM7.load(hardwareMap.appContext.getAssets().open("m7_shot_table.bin"))}.
      */
-    public static boolean startRebuildAsync() {
-        if (!rebuilding.compareAndSet(false, true)) {
-            return false;
+    public static ShotTableM7 load(InputStream in) throws IOException {
+        if (in == null) {
+            throw new IllegalArgumentException("InputStream must not be null");
         }
-        final ShotTableM7Builder.Params params;
-        try {
-            params = ShotTableM7Builder.Params.captureLive();
-        } catch (Throwable t) {
-            lastRebuildMsVal = 0L;
-            String msg = t.getMessage();
-            lastRebuildErrorVal = (msg != null && !msg.isEmpty()) ? msg : t.getClass().getSimpleName();
-            rebuildSeqCounter.incrementAndGet();
-            rebuilding.set(false);
-            return false;
+        return new ShotTableM7(readTableData(in));
+    }
+
+    /**
+     * Loads a binary M7 shot table from a file on disk (e.g., {@code /sdcard/FIRST/m7_shot_table.bin}).
+     */
+    public static ShotTableM7 loadFromFile(File file) throws IOException {
+        if (file == null) {
+            throw new IllegalArgumentException("File must not be null");
         }
-        Thread th = new Thread(new Runnable() {
-            @Override
-            public void run() {
-                long t0 = System.nanoTime();
-                try {
-                    TableData built = ShotTableM7Builder.build(params);
-                    long elapsed = Math.max(0L, (System.nanoTime() - t0) / 1_000_000L);
-                    table = built;
-                    loadFailed = false;
-                    lastRebuildMsVal = elapsed;
-                    lastRebuildErrorVal = null;
-                } catch (Throwable t) {
-                    long elapsed = Math.max(0L, (System.nanoTime() - t0) / 1_000_000L);
-                    lastRebuildMsVal = elapsed;
-                    String msg = t.getMessage();
-                    lastRebuildErrorVal = (msg != null && !msg.isEmpty()) ? msg : t.getClass().getSimpleName();
-                } finally {
-                    rebuildSeqCounter.incrementAndGet();
-                    rebuilding.set(false);
-                }
-            }
-        }, "m7-rebuild");
-        th.setDaemon(true);
-        th.setPriority(Thread.MIN_PRIORITY);
-        try {
-            th.start();
-        } catch (Throwable t) {
-            lastRebuildMsVal = 0L;
-            String msg = t.getMessage();
-            lastRebuildErrorVal = (msg != null && !msg.isEmpty()) ? msg : t.getClass().getSimpleName();
-            rebuildSeqCounter.incrementAndGet();
-            rebuilding.set(false);
-            return false;
+        return load(new FileInputStream(file));
+    }
+
+    /** Convenience overload accepting a filesystem path string. */
+    public static ShotTableM7 loadFromFile(String path) throws IOException {
+        if (path == null || path.isEmpty()) {
+            throw new IllegalArgumentException("File path must not be null or empty");
         }
-        return true;
+        return loadFromFile(new File(path));
     }
 
-    public static boolean isRebuilding() {
-        return rebuilding.get();
+    /**
+     * Loads the default classpath resource {@value #DEFAULT_RESOURCE_PATH}
+     * (e.g., {@code TeamCode/src/main/resources/m7_shot_table.bin}).
+     */
+    public static ShotTableM7 loadFromResource() throws IOException {
+        return loadFromResource(DEFAULT_RESOURCE_PATH);
     }
 
-    public static int rebuildSeq() {
-        return rebuildSeqCounter.get();
-    }
-
-    public static long lastRebuildMs() {
-        return lastRebuildMsVal;
-    }
-
-    public static String lastRebuildError() {
-        return lastRebuildErrorVal;
-    }
-
-    private static final ThreadLocal<double[]> SCRATCH = new ThreadLocal<double[]>() {
-        @Override
-        protected double[] initialValue() {
-            return new double[4];
+    /**
+     * Loads a binary M7 shot table from a classpath resource
+     * (e.g., {@code "/m7_shot_table.bin"}).
+     */
+    public static ShotTableM7 loadFromResource(String resourcePath) throws IOException {
+        String path = (resourcePath == null || resourcePath.isEmpty())
+                ? DEFAULT_RESOURCE_PATH
+                : resourcePath;
+        InputStream res = ShotTableM7.class.getResourceAsStream(path);
+        if (res == null && !path.startsWith("/")) {
+            res = ShotTableM7.class.getResourceAsStream("/" + path);
         }
-    };
-
-    private static TableData getTable() {
-        TableData t = table;
-        if (t != null || loadFailed) return t;
-        synchronized (ShotTableM7.class) {
-            t = table;
-            if (t != null || loadFailed) return t;
-            try {
-                t = loadTable();
-                table = t;
-                return t;
-            } catch (IOException | RuntimeException e) {
-                loadFailed = true;
-                return null;
-            }
+        if (res == null) {
+            throw new IOException("Cannot locate M7 shot table resource: " + path);
         }
+        return load(res);
     }
 
-    private static InputStream openTableStream() throws IOException {
-        InputStream res = ShotTableM7.class.getResourceAsStream(RESOURCE_PATH);
-        if (res != null) return res;
-        String[] fallbacks = new String[] {
-                "TeamCode/src/main/resources/m7_shot_table.bin",
-                "../TeamCode/src/main/resources/m7_shot_table.bin",
-                "../../TeamCode/src/main/resources/m7_shot_table.bin"
-        };
-        for (int i = 0; i < fallbacks.length; i++) {
-            File f = new File(fallbacks[i]);
-            if (f.isFile()) {
-                return new FileInputStream(f);
-            }
-        }
-        throw new IOException("Cannot locate m7_shot_table.bin on classpath or filesystem fallbacks");
-    }
-
-    private static TableData loadTable() throws IOException {
-        try (InputStream raw = openTableStream();
-             DataInputStream dis = new DataInputStream(new BufferedInputStream(raw))) {
+    private static TableData readTableData(InputStream raw) throws IOException {
+        try (InputStream in = raw;
+             DataInputStream dis = new DataInputStream(new BufferedInputStream(in))) {
             int magic = dis.readInt();
             int version = dis.readInt();
             if (magic != MAGIC || version != VERSION) {
@@ -399,7 +437,9 @@ public final class ShotTableM7 {
             double hStep = dis.readDouble();
             int nh = dis.readInt();
 
-            if (nd < 2 || nv < 2 || nh < 2 || dStep <= 0.0 || vStep <= 0.0 || hStep <= 0.0) {
+            if (nd < 2 || dStep <= 0.0
+                    || nv < 1 || (nv > 1 && vStep <= 0.0)
+                    || nh < 1 || (nh > 1 && hStep <= 0.0)) {
                 throw new IOException("Invalid M7 grid dimensions: " + nd + "x" + nv + "x" + nh);
             }
 
@@ -423,71 +463,81 @@ public final class ShotTableM7 {
         }
     }
 
-    public static double kv(double hood) {
-        TableData t = getTable();
-        return t != null ? t.kv(hood) : Double.NaN;
+    /**
+     * Overrides the maximum shooter RPM used for lateral-velocity feasibility gating in
+     * {@link #solveMoving}. Pass {@code Double.NaN} or {@code <= 0} to revert to the table's
+     * auto-detected max RPM.
+     *
+     * @return {@code this} for fluent chaining.
+     */
+    public ShotTableM7 setMaxRpm(double maxRpm) {
+        this.maxRpm = (Double.isFinite(maxRpm) && maxRpm > 0.0) ? maxRpm : table.tableMaxRpm;
+        return this;
     }
 
-    public static double thetaDeg(double hood) {
-        TableData t = getTable();
-        return t != null ? t.thetaDeg(hood) : Double.NaN;
+    /** Returns the active maximum shooter RPM (table-derived unless overridden via {@link #setMaxRpm}). */
+    public double getMaxRpm() {
+        return maxRpm;
     }
 
-    public static double hoodOpt(double distIn) {
-        TableData t = getTable();
-        return t != null ? t.lookupHoodOpt(distIn) : Double.NaN;
+    /** Returns the maximum finite {@code rpmMax} found in the loaded binary table. */
+    public double tableMaxRpm() {
+        return table.tableMaxRpm;
     }
 
-    public static double dMin() {
-        TableData t = getTable();
-        return t != null ? t.dMin : Double.NaN;
+    public double kv(double hood) {
+        return table.kv(hood);
     }
 
-    public static double dMax() {
-        TableData t = getTable();
-        return t != null ? t.dMax : Double.NaN;
+    public double thetaDeg(double hood) {
+        return table.thetaDeg(hood);
     }
 
-    public static double vMin() {
-        TableData t = getTable();
-        return t != null ? t.vMin : Double.NaN;
+    public double hoodOpt(double distIn) {
+        return table.lookupHoodOpt(distIn);
     }
 
-    public static double vMax() {
-        TableData t = getTable();
-        return t != null ? t.vMax : Double.NaN;
+    public double dMin() { return table.dMin; }
+    public double dMax() { return table.dMax; }
+    public double dStep() { return table.dStep; }
+    public int nd() { return table.nd; }
+
+    public double vMin() { return table.vMin; }
+    public double vMax() { return table.vMax; }
+    public double vStep() { return table.vStep; }
+    public int nv() { return table.nv; }
+
+    public double hMin() { return table.hMin; }
+    public double hMax() { return table.hMax; }
+    public double hStep() { return table.hStep; }
+    public int nh() { return table.nh; }
+
+    public double kvMax() { return table.kvMax; }
+    public double dkv() { return table.dkv; }
+    public double hTau() { return table.hTau; }
+    public double theta0Deg() { return table.theta0Deg; }
+    public double thetaSlopeDeg() { return table.thetaSlopeDeg; }
+    public double cd() { return table.cd; }
+    public double launchZIn() { return table.launchZIn; }
+    public double marginIn() { return table.marginIn; }
+
+    public double minStationaryDistIn() {
+        return table.minStatDistIn;
     }
 
-    public static double hMin() {
-        TableData t = getTable();
-        return t != null ? t.hMin : Double.NaN;
-    }
-
-    public static double hMax() {
-        TableData t = getTable();
-        return t != null ? t.hMax : Double.NaN;
-    }
-
-    public static double minStationaryDistIn() {
-        TableData t = getTable();
-        return t != null ? t.minStatDistIn : Double.NaN;
-    }
-
-    public static double maxStationaryDistIn() {
-        TableData t = getTable();
-        return t != null ? t.maxStatDistIn : Double.NaN;
+    public double maxStationaryDistIn() {
+        return table.maxStatDistIn;
     }
 
     /**
-     * O(1) v0-space trilinear lookup into out4 = {rpmMin, rpmMax, tofSec, entryDeg}.
-     * Returns false if out of bounds or any corner with weight > 1e-5 is NaN.
+     * O(1) v0-space trilinear lookup into {@code out4 = {rpmMin, rpmMax, tofSec, entryDeg}}.
+     * Returns false if out of bounds or any contributing corner is NaN.
      */
-    public static boolean trilinearLookup(double d, double vRad, double hood, double[] out4) {
+    public boolean trilinearLookup(double d, double vRad, double hood, double[] out4) {
         if (out4 == null || out4.length < 4) {
             throw new IllegalArgumentException("out4 must have length >= 4");
         }
-        TableData t = getTable();
-        return t != null && t.trilinear(d, vRad, hood, out4);
+        return table.trilinear(d, vRad, hood, out4);
     }
 
     private static double clampAimBias(double aimBias) {
@@ -505,13 +555,16 @@ public final class ShotTableM7 {
      * across the valid stationary hood range at distance d.
      */
     private static double computeTargetHood(TableData tbl, double d, double hoodBias, double[] tmp) {
+        if (tbl.nh <= 1) {
+            return tbl.hMin;
+        }
         double hOpt = tbl.lookupHoodOpt(d);
         double bias = clampHoodBias(hoodBias);
 
         double hValidMin = Double.NaN;
         double hValidMax = Double.NaN;
         for (int k = 0; k < tbl.nh; k++) {
-            double h = tbl.hMin + k * tbl.hStep;
+            double h = tbl.hoodAt(k);
             if (tbl.trilinear(d, 0.0, h, tmp)) {
                 if (Double.isNaN(hValidMin)) hValidMin = h;
                 hValidMax = h;
@@ -565,18 +618,16 @@ public final class ShotTableM7 {
         out.horizSpeedInS = hSpeed;
     }
 
-    public static Result solveStationary(double distIn, double aimBias, double hoodBias) {
+    /** Convenience allocating stationary solve. */
+    public Result solveStationary(double distIn, double aimBias, double hoodBias) {
         Result r = new Result();
         solveStationary(distIn, aimBias, hoodBias, r);
         return r;
     }
 
-    public static boolean solveStationary(double distIn, double aimBias, double hoodBias, Result out) {
-        TableData tbl = getTable();
-        if (tbl == null) {
-            out.fail("NO_TABLE", distIn, 0.0, 0.0);
-            return false;
-        }
+    /** Zero-allocation stationary solve writing into {@code out}. */
+    public boolean solveStationary(double distIn, double aimBias, double hoodBias, Result out) {
+        TableData tbl = this.table;
         if (!Double.isFinite(distIn) || distIn < tbl.dMin || distIn > tbl.dMax) {
             out.fail("OOB_DIST", distIn, 0.0, 0.0);
             return false;
@@ -592,24 +643,21 @@ public final class ShotTableM7 {
         return true;
     }
 
-    public static Result solveMoving(double distIn, double vRadInS, double vTanInS,
-                                     double aimBias, double hoodBias) {
+    /** Convenience allocating 3D Shoot-on-the-Move solve. */
+    public Result solveMoving(double distIn, double vRadInS, double vTanInS,
+                              double aimBias, double hoodBias) {
         Result r = new Result();
         solveMoving(distIn, vRadInS, vTanInS, aimBias, hoodBias, r);
         return r;
     }
 
     /**
-     * Exact 3D Shoot-on-the-Move solver matching ShotTableGen's drag cancellation + bidirectional
-     * outward hood fallback. Zero allocation on the hot path.
+     * Exact 3D Shoot-on-the-Move solver matching ShotTableGen's drag cancellation and
+     * bidirectional outward hood fallback. Zero allocation on the hot path.
      */
-    public static boolean solveMoving(double distIn, double vRadInS, double vTanInS,
-                                      double aimBias, double hoodBias, Result out) {
-        TableData tbl = getTable();
-        if (tbl == null) {
-            out.fail("NO_TABLE", distIn, vRadInS, vTanInS);
-            return false;
-        }
+    public boolean solveMoving(double distIn, double vRadInS, double vTanInS,
+                               double aimBias, double hoodBias, Result out) {
+        TableData tbl = this.table;
         if (!Double.isFinite(distIn) || distIn < tbl.dMin || distIn > tbl.dMax) {
             out.fail("OOB_DIST", distIn, vRadInS, vTanInS);
             return false;
@@ -618,7 +666,7 @@ public final class ShotTableM7 {
             out.fail("OOB_VRAD", distIn, vRadInS, vTanInS);
             return false;
         }
-        double maxPossibleH = tbl.kv(tbl.hMax) * MAX_RPM * Math.cos(Math.toRadians(tbl.thetaDeg(tbl.hMax)));
+        double maxPossibleH = tbl.maxKvCosTheta * this.maxRpm;
         if (Math.abs(vTanInS) > MAX_TAN_RATIO * maxPossibleH) {
             out.fail("TAN_EXCEEDS_H", distIn, vRadInS, vTanInS);
             return false;
@@ -644,27 +692,30 @@ public final class ShotTableM7 {
         boolean sawOobVrad = "OOB_VRAD".equals(primaryReason);
         boolean sawNoConv = "NO_CONVERGE".equals(primaryReason);
 
-        double hBase = Math.round(hoodTarget * 200.0) / 200.0;
-        double maxSpan = Math.max(tbl.hMax - hBase, hBase - tbl.hMin) + FALLBACK_HOOD_STEP;
-        for (double delta = 0.0; delta <= maxSpan + 1e-9; delta += FALLBACK_HOOD_STEP) {
-            double hFlat = hBase + delta;
-            if (hFlat >= tbl.hMin - 1e-9 && hFlat <= tbl.hMax + 1e-9) {
-                double hc = Math.max(tbl.hMin, Math.min(tbl.hMax, hFlat));
-                String reason = trySolveHood3D(tbl, distIn, vRadInS, vTanInS, hc, bias, rpmSeed, out);
-                if (reason == null) return true;
-                if ("TAN_EXCEEDS_H".equals(reason)) sawTan = true;
-                else if ("OOB_VRAD".equals(reason)) sawOobVrad = true;
-                else if ("NO_CONVERGE".equals(reason)) sawNoConv = true;
-            }
-            if (delta > 0.0) {
-                double hSteep = hBase - delta;
-                if (hSteep >= tbl.hMin - 1e-9 && hSteep <= tbl.hMax + 1e-9) {
-                    double hc = Math.max(tbl.hMin, Math.min(tbl.hMax, hSteep));
+        if (tbl.nh > 1 && tbl.fallbackHoodStep > 0.0) {
+            double step = tbl.fallbackHoodStep;
+            double hBase = Math.round(hoodTarget / step) * step;
+            double maxSpan = Math.max(tbl.hMax - hBase, hBase - tbl.hMin) + step;
+            for (double delta = 0.0; delta <= maxSpan + 1e-9; delta += step) {
+                double hFlat = hBase + delta;
+                if (hFlat >= tbl.hMin - 1e-9 && hFlat <= tbl.hMax + 1e-9) {
+                    double hc = Math.max(tbl.hMin, Math.min(tbl.hMax, hFlat));
                     String reason = trySolveHood3D(tbl, distIn, vRadInS, vTanInS, hc, bias, rpmSeed, out);
                     if (reason == null) return true;
                     if ("TAN_EXCEEDS_H".equals(reason)) sawTan = true;
                     else if ("OOB_VRAD".equals(reason)) sawOobVrad = true;
                     else if ("NO_CONVERGE".equals(reason)) sawNoConv = true;
+                }
+                if (delta > 0.0) {
+                    double hSteep = hBase - delta;
+                    if (hSteep >= tbl.hMin - 1e-9 && hSteep <= tbl.hMax + 1e-9) {
+                        double hc = Math.max(tbl.hMin, Math.min(tbl.hMax, hSteep));
+                        String reason = trySolveHood3D(tbl, distIn, vRadInS, vTanInS, hc, bias, rpmSeed, out);
+                        if (reason == null) return true;
+                        if ("TAN_EXCEEDS_H".equals(reason)) sawTan = true;
+                        else if ("OOB_VRAD".equals(reason)) sawOobVrad = true;
+                        else if ("NO_CONVERGE".equals(reason)) sawNoConv = true;
+                    }
                 }
             }
         }
@@ -708,7 +759,7 @@ public final class ShotTableM7 {
         boolean converged = false;
 
         for (int it = 0; it < MAX_SOLVE_ITERS; it++) {
-            if (vRadEff < tbl.vMin || vRadEff > tbl.vMax) {
+            if (vRadEff < tbl.vMin - 1e-9 || vRadEff > tbl.vMax + 1e-9) {
                 return "OOB_VRAD";
             }
             if (!tbl.trilinear(d, vRadEff, hood, buf)) {
@@ -740,7 +791,7 @@ public final class ShotTableM7 {
         }
 
         // Final consistency evaluation at converged vRadEff
-        if (vRadEff < tbl.vMin || vRadEff > tbl.vMax) {
+        if (vRadEff < tbl.vMin - 1e-9 || vRadEff > tbl.vMax + 1e-9) {
             return "OOB_VRAD";
         }
         if (!tbl.trilinear(d, vRadEff, hood, buf)) {
@@ -755,7 +806,7 @@ public final class ShotTableM7 {
         }
         leadRad = Math.asin(-vTan / hSpeed);
         double vRadEffFinal = vRad + Math.sqrt(hSpeed * hSpeed - vTan * vTan) - hSpeed;
-        if (vRadEffFinal < tbl.vMin || vRadEffFinal > tbl.vMax) {
+        if (vRadEffFinal < tbl.vMin - 1e-9 || vRadEffFinal > tbl.vMax + 1e-9) {
             return "OOB_VRAD";
         }
         if (!tbl.trilinear(d, vRadEffFinal, hood, buf)) {

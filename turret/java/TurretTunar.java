@@ -1,3 +1,22 @@
+/*
+ * ============================================================================
+ * REFERENCE CODE ONLY — NOT A STANDALONE DROP-IN LIBRARY (FTC #25577 ZAGANOS)
+ * ============================================================================
+ * This OpMode is a reference snapshot from Team #25577's CR-servo TurretTunar.
+ * It depends on team-specific classes that you must stub, replace, or delete:
+ *   - com.bylazar.configurables.annotations.Configurable (Panels annotation)
+ *   - org.firstinspires.ftc.teamcode.config.{RobotConstants, Commands, Settings}
+ *   - org.firstinspires.ftc.teamcode.robot.{Hubs, Tele}
+ *   - org.firstinspires.ftc.teamcode.subsystems.{FlowerIntake, Hood, Shooter, simple.Turret}
+ *   - org.firstinspires.ftc.teamcode.tuning.TurretTunarCore
+ *
+ * CRITICAL SAFETY WARNING — WIDE DEFAULT SWEEP LIMITS (+-180 DEG!):
+ *   Pressing START automatically chains SERVO -> FF -> VEL -> POS -> SHOOTER
+ *   sweeps up to +-180 deg (abort +-190 deg). YOU MUST configure YOUR robot's
+ *   physical soft stops and clear hood/cable obstructions BEFORE running, or
+ *   you WILL rip cables and smash mechanical hard stops!
+ * ============================================================================
+ */
 package org.firstinspires.ftc.teamcode.opmodes.test;
 
 import com.bylazar.configurables.annotations.Configurable;

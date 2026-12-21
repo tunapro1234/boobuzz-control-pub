@@ -1,3 +1,20 @@
+/*
+ * ============================================================================
+ * REFERENCE CODE ONLY — NOT A STANDALONE DROP-IN LIBRARY (FTC #25577 ZAGANOS)
+ * ============================================================================
+ * This file is a reference snapshot from Team #25577's CR-servo TurretTunar.
+ * It depends on team-specific classes that you must stub, replace, or delete:
+ *   - org.firstinspires.ftc.teamcode.config.{RobotConstants, CodeOnly, Doc}
+ *   - org.firstinspires.ftc.teamcode.subsystems.simple.Turret
+ *
+ * CRITICAL SAFETY WARNING — WIDE DEFAULT SWEEP LIMITS (+-180 DEG!):
+ *   TurretTunarCore defaults to wide sweep bounds (RUN_END/START up to +-180 deg,
+ *   ABORT_DEG = +-190 deg) and drives open-loop sweeps up to 1.0 servo power.
+ *   YOU MUST set RobotConstants soft stops (RUN_END, HOLD_MAX, ABORT_DEG, START)
+ *   and Turret.minDeg/maxDeg to YOUR robot's safe mechanical window BEFORE
+ *   running, or you WILL rip cables and smash mechanical hard stops!
+ * ============================================================================
+ */
 package org.firstinspires.ftc.teamcode.tuning;
 
 import org.firstinspires.ftc.teamcode.config.RobotConstants;

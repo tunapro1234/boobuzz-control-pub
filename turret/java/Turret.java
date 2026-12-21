@@ -1,3 +1,21 @@
+/*
+ * ============================================================================
+ * REFERENCE CODE ONLY — NOT A STANDALONE DROP-IN LIBRARY (FTC #25577 ZAGANOS)
+ * ============================================================================
+ * This file is a reference snapshot from Team #25577's CR-servo turret.
+ * It depends on team-specific classes that you must stub, replace, or delete:
+ *   - com.bylazar.configurables.annotations.Configurable (Panels annotation)
+ *   - org.firstinspires.ftc.teamcode.config.{RobotConstants, CodeOnly, Doc}
+ *   - org.firstinspires.ftc.teamcode.subsystems.TurretSwitch
+ *
+ * SAFETY WARNING — MECHANICAL STOPS & CABLE PROTECTION:
+ *   Before powering ANY turret, set minDeg / maxDeg (from RobotConstants) to
+ *   match YOUR robot's physical soft stops and cable wrap clearance. Never
+ *   reuse ZAGANOS's CR-servo constants (kS, FF tables, limits) on another robot.
+ *   If your turret uses a geared DC/brushless motor, do NOT use this CR-servo
+ *   stiction/rational-FF architecture — use standard DC velocity/position control.
+ * ============================================================================
+ */
 package org.firstinspires.ftc.teamcode.subsystems.simple;
 
 import com.bylazar.configurables.annotations.Configurable;

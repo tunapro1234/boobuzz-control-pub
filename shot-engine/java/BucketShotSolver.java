@@ -1,7 +1,5 @@
 package org.firstinspires.ftc.teamcode.aim;
 
-import org.firstinspires.ftc.teamcode.config.RobotConstants;
-
 import java.util.Arrays;
 
 /**
@@ -19,12 +17,12 @@ public final class BucketShotSolver {
     public static final double M_TO_IN = 1.0 / IN_TO_M;
     public static final double G_MPS2 = 9.81;
 
-    // M7 aerodynamics
-    public static final double KV_MAX = 0.1572;
-    public static final double DKV = 0.0;
-    public static final double H_TAU = 0.01634;
-    public static final double THETA0_DEG = 82.80;
-    public static final double THETA_SLOPE_DEG = -33.65;
+    // M7 aerodynamics (FIT_A competition calibration defaults; override via ensureBuilt/solveInto)
+    public static final double KV_MAX = 0.218962;
+    public static final double DKV = 0.062925;
+    public static final double H_TAU = 10.0;
+    public static final double THETA0_DEG = 79.88;
+    public static final double THETA_SLOPE_DEG = -30.03;
 
     // Grid specification
     public static final double D_MIN_IN = 20.0;
@@ -35,8 +33,8 @@ public final class BucketShotSolver {
     public static final double V_STEP_IN_S = 20.0;
     public static final int NV = 8;  // -80 .. +60 in/s
 
-    public static final double H_MIN = RobotConstants.HOOD_MIN;
-    public static final double H_MAX = RobotConstants.HOOD_MAX;
+    public static final double H_MIN = 0.10;
+    public static final double H_MAX = 0.78;
     public static final int NH = 7;
     public static final double H_STEP = (H_MAX - H_MIN) / (NH - 1);
 
@@ -144,6 +142,7 @@ public final class BucketShotSolver {
 
         final double minStatDistIn;
         final double maxStatDistIn;
+        final double maxKvCosTheta;
         final long buildTimeMs;
 
         TableData(double bucketHeightIn, double bucketDiameterIn, double cd, double launchZIn,
@@ -166,6 +165,14 @@ public final class BucketShotSolver {
             this.tof = tof;
             this.entryDeg = entryDeg;
             this.buildTimeMs = buildTimeMs;
+
+            double maxProd = 0.0;
+            for (int k = 0; k < nh; k++) {
+                double h = hMin + k * hStep;
+                double prod = kv(h) * Math.max(0.0, Math.cos(Math.toRadians(thetaDeg(h))));
+                if (Double.isFinite(prod) && prod > maxProd) maxProd = prod;
+            }
+            this.maxKvCosTheta = maxProd;
 
             double minD = Double.NaN;
             double maxD = Double.NaN;
@@ -334,7 +341,7 @@ public final class BucketShotSolver {
         double dkvVal = sanitize(dkv, DKV, -0.5, 0.5);
         double hTauVal = sanitize(hTau, H_TAU, 1e-4, 1e4);
         double th0Val = sanitize(theta0Deg, THETA0_DEG, 10.0, 89.5);
-        double thSlopeVal = sanitize(thetaSlopeDeg, THETA_SLOPE_DEG, -80.0, 0.0);
+        double thSlopeVal = sanitize(thetaSlopeDeg, THETA_SLOPE_DEG, -80.0, 80.0);
 
         TableData t = cachedTable;
         if (t != null && t.matches(h, diam, cdVal, lz, kvMaxVal, dkvVal, hTauVal, th0Val, thSlopeVal)) {
@@ -443,7 +450,7 @@ public final class BucketShotSolver {
             out.fail("OOB_VRAD", distIn, vRadInS, vTanInS);
             return false;
         }
-        double maxPossibleH = tbl.kv(tbl.hMax) * MAX_RPM * Math.cos(Math.toRadians(tbl.thetaDeg(tbl.hMax)));
+        double maxPossibleH = tbl.maxKvCosTheta * MAX_RPM;
         if (Math.abs(vTanInS) > MAX_TAN_RATIO * maxPossibleH) {
             out.fail("TAN_EXCEEDS_H", distIn, vRadInS, vTanInS);
             return false;

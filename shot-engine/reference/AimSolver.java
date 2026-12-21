@@ -1,3 +1,7 @@
+/*
+ * REFERENCE CODE ONLY — Team #25577 TeamCode integration, requires FTC SDK / Pedro Pathing / RobotConstants.
+ * For standalone pure-Java 8 runtime & generator, use shot-engine/java/{ShotTableM7,ShotTableGen,BucketShotSolver}.java.
+ */
 package org.firstinspires.ftc.teamcode.aim;
 
 import org.firstinspires.ftc.teamcode.config.RobotConstants;
