@@ -16,6 +16,17 @@ build/
 .idea/
 *.iml
 
+# LaTeX build artifacts
+*.aux
+*.log
+*.out
+*.toc
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+*.nav
+*.snm
+
 # OS / Editor
 .DS_Store
 Thumbs.db

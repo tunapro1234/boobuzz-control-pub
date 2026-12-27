@@ -1,0 +1,498 @@
+\documentclass[10pt, a4paper]{article}
+
+% =========================================================================
+% FTC 25577 Zaganos — Boobuzz Control Stack Whitepaper
+% Design language matched to Zaganos Software Architecture Technical Doc
+% and boobuzz.tunapro.xyz:
+%   - Pure white page, generous whitespace (space separates, not boxes)
+%   - Swiss neo-grotesque sans-serif typography (TeX Gyre Heros)
+%   - Neutral warm charcoal ink + subtle hairlines + ONE blue accent (#2A6FDB)
+%   - Semantic colors ONLY for status/data meaning (good / warn / bad)
+%   - Left-aligned ragged table columns (zero stretched word rivers)
+% =========================================================================
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[english]{babel}
+\usepackage{lmodern}
+\usepackage[scale=0.94]{tgheros}
+\renewcommand{\familydefault}{\sfdefault}
+
+\usepackage{geometry}
+\geometry{a4paper, left=2.4cm, right=2.4cm, top=2.4cm, bottom=2.4cm}
+
+\usepackage{setspace}
+\setstretch{1.22}
+
+\usepackage{amsmath, amssymb, amsfonts}
+\usepackage{xcolor}
+\usepackage{colortbl}
+\usepackage{tikz}
+\usetikzlibrary{shapes.geometric, arrows.meta, positioning, calc, backgrounds, fit}
+\usepackage{float}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{caption}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{microtype}
+\usepackage{enumitem}
+\usepackage{needspace}
+\usepackage{hyperref}
+
+% --- Exact boobuzz.tunapro.xyz Color Tokens ---
+\definecolor{ink}{HTML}{141413}
+\definecolor{ink2}{HTML}{474742}
+\definecolor{muted}{HTML}{73736C}
+\definecolor{surface}{HTML}{F6F6F4}
+\definecolor{rulelight}{HTML}{E6E6E2}
+\definecolor{rulestrong}{HTML}{CFCFC9}
+\definecolor{accent}{HTML}{2A6FDB}
+\definecolor{accentbg}{HTML}{F3F7FD}
+\definecolor{warnbg}{HTML}{FDF8EE}
+\definecolor{good}{HTML}{0E8A3A}
+\definecolor{warn}{HTML}{B07200}
+\definecolor{bad}{HTML}{C63232}
+
+\color{ink}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.72em}
+\setlength{\emergencystretch}{3em}
+
+\hypersetup{
+    unicode=true,
+    colorlinks=true,
+    linkcolor=ink,
+    filecolor=accent,
+    urlcolor=accent,
+    citecolor=accent,
+    pdftitle={Boobuzz Control Stack -- FTC 25577 Zaganos Engineering Whitepaper},
+    pdfauthor={FTC Team 25577 Zaganos Software Team}
+}
+
+% --- Clean Editorial Headings ---
+\titleformat{\section}
+  {\LARGE\bfseries\color{ink}}
+  {{\color{accent}\thesection}\hspace{0.55em}}{0pt}{}
+  [\vspace{4pt}{\color{rulelight}\titlerule[0.8pt]}]
+\titlespacing*{\section}{0pt}{2.0em}{1.0em}
+
+\titleformat{\subsection}
+  {\large\bfseries\color{ink}}
+  {{\color{muted}\thesubsection}\hspace{0.55em}}{0pt}{}
+\titlespacing*{\subsection}{0pt}{1.4em}{0.5em}
+
+\titleformat{\subsubsection}
+  {\normalsize\bfseries\color{ink2}}
+  {{\color{muted}\thesubsubsection}\hspace{0.5em}}{0pt}{}
+\titlespacing*{\subsubsection}{0pt}{1.1em}{0.35em}
+
+% --- Running Header / Footer ---
+\pagestyle{fancy}
+\fancyhf{}
+\setlength{\headheight}{20pt}
+\setlength{\headsep}{16pt}
+\lhead{\footnotesize\color{muted}{\color{accent}$\bullet$}\hspace{0.45em}\textbf{\color{ink2}Zaganos \#25577} \quad Boobuzz Control Stack Whitepaper}
+\rhead{\footnotesize\color{muted}FTC 2026--2027}
+\cfoot{\footnotesize\color{muted}\thepage}
+\renewcommand{\headrulewidth}{0.5pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{rulelight}\leaders\hrule height \headrulewidth\hfill}}
+
+% --- Inline Code & Status Badges ---
+\newcommand{\code}[1]{\ifmmode\text{\ttfamily\small #1}\else{\ttfamily\small #1}\fi}
+\pdfstringdefDisableCommands{\def\code#1{#1}\def\to{->}}
+\newcommand{\statusdot}[2]{{\footnotesize\bfseries\color{#1}$\bullet$\hspace{0.35em}#2}}
+
+% --- Left-Aligned Ragged Table Column Types ---
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\newcolumntype{C}[1]{>{\centering\arraybackslash}p{#1}}
+\newcolumntype{R}[1]{>{\raggedleft\arraybackslash}p{#1}}
+
+\renewcommand{\arraystretch}{1.32}
+\setlength{\tabcolsep}{6.5pt}
+\arrayrulecolor{rulestrong}
+
+\setlist[itemize]{leftmargin=1.4em, itemsep=0.32em, topsep=0.30em, parsep=0pt}
+\setlist[enumerate]{leftmargin=1.6em, itemsep=0.35em, topsep=0.30em, parsep=0pt}
+
+\captionsetup{
+    font={small, color=ink2},
+    labelfont={bf, color=ink},
+    justification=raggedright,
+    singlelinecheck=false,
+    skip=8pt,
+    margin=0.15cm
+}
+\setlength{\intextsep}{14pt plus 4pt minus 2pt}
+\setlength{\textfloatsep}{16pt plus 4pt minus 2pt}
+
+% --- Editorial Callout Strips ---
+\newsavebox{\stripbox}
+\newenvironment{notebox}[1]{%
+    \vspace{0.6em}%
+    \noindent\begin{lrbox}{\stripbox}%
+    \begin{minipage}{\dimexpr\linewidth-24pt\relax}%
+    \vspace{4pt}%
+    {\small\bfseries\color{ink}#1}\par\vspace{3pt}\small\color{ink2}%
+}{%
+    \vspace{4pt}%
+    \end{minipage}%
+    \end{lrbox}%
+    \noindent{\color{accent}\vrule width 2.2pt}%
+    \colorbox{surface}{\hspace{6pt}\usebox{\stripbox}\hspace{6pt}}%
+    \par\vspace{0.6em}%
+}
+
+\newenvironment{warnstrip}[1]{%
+    \vspace{0.6em}%
+    \noindent\begin{lrbox}{\stripbox}%
+    \begin{minipage}{\dimexpr\linewidth-24pt\relax}%
+    \vspace{4pt}%
+    {\small\bfseries\color{warn}#1}\par\vspace{3pt}\small\color{ink2}%
+}{%
+    \vspace{4pt}%
+    \end{minipage}%
+    \end{lrbox}%
+    \noindent{\color{warn}\vrule width 2.4pt}%
+    \colorbox{warnbg}{\hspace{6pt}\usebox{\stripbox}\hspace{6pt}}%
+    \par\vspace{0.6em}%
+}
+
+\newenvironment{coderef}[1]{%
+    \vspace{0.6em}%
+    \noindent\begin{lrbox}{\stripbox}%
+    \begin{minipage}{\dimexpr\linewidth-24pt\relax}%
+    \raggedright%
+    \vspace{4pt}%
+    {\footnotesize\bfseries\color{accent}DROP-IN FILES \& VERIFICATION}\hspace{0.5em}{\footnotesize\color{muted}--- #1}\par\vspace{3pt}\footnotesize\color{ink2}%
+}{%
+    \vspace{4pt}%
+    \end{minipage}%
+    \end{lrbox}%
+    \noindent{\color{rulestrong}\vrule width 1.5pt}%
+    \colorbox{accentbg}{\hspace{6pt}\usebox{\stripbox}\hspace{6pt}}%
+    \par\vspace{0.6em}%
+}
+
+% --- Minimalist KPI Cell ---
+\newcommand{\kpicell}[3]{%
+    \begin{minipage}[t]{0.228\linewidth}%
+    \raggedright%
+    {\color{rulestrong}\rule{\linewidth}{0.7pt}}\par\vspace{5pt}%
+    {\footnotesize\color{muted}#1}\par\vspace{2pt}%
+    {\LARGE\bfseries\color{ink}#2}\par\vspace{3pt}%
+    {\scriptsize\color{ink2}#3}%
+    \end{minipage}%
+}
+
+% --- Minimalist Flat TikZ Diagram Styles ---
+\tikzset{
+    nodebox/.style={
+        rectangle, draw=rulestrong, line width=0.8pt, fill=white,
+        rounded corners=3pt, minimum height=2.4em, align=center,
+        font=\footnotesize, text=ink, inner sep=5.5pt
+    },
+    surfbox/.style={
+        rectangle, draw=rulestrong, line width=0.8pt, fill=surface,
+        rounded corners=3pt, minimum height=2.4em, align=center,
+        font=\footnotesize, text=ink, inner sep=5.5pt
+    },
+    accentbox/.style={
+        rectangle, draw=accent, line width=1.1pt, fill=accentbg,
+        rounded corners=3pt, minimum height=2.4em, align=center,
+        font=\footnotesize, text=ink, inner sep=5.5pt
+    },
+    arr/.style={-{Stealth[length=5pt, width=4pt]}, line width=0.85pt, draw=ink2},
+    b_arr/.style={-{Stealth[length=5pt, width=4pt]}, line width=1.0pt, draw=accent},
+    d_arr/.style={-{Stealth[length=5pt, width=4pt]}, line width=0.8pt, dashed, draw=muted}
+}
+
+\setcounter{tocdepth}{2}
+\setcounter{secnumdepth}{3}
+
+\begin{document}
+
+% =========================================================================
+% COVER PAGE
+% =========================================================================
+\thispagestyle{empty}
+\vspace*{0.1cm}
+
+{\footnotesize\bfseries\color{muted}{\color{accent}$\bullet$}\hspace{0.55em}FIRST TECH CHALLENGE \quad$\cdot$\quad BIOBUZZ (2026--2027) \quad$\cdot$\quad TEAM \#25577 ZAGANOS}
+
+\vspace{0.6cm}
+{\fontsize{27}{32}\selectfont\bfseries\color{ink} Boobuzz Control Stack\\Engineering Whitepaper\par}
+
+\vspace{0.35cm}
+{\large\color{ink2} Standalone drop-in dead-time flywheel control, cascade-DOB turret control, 3-error robust 3D RK4 ballistics (\code{Messi7}), and collision-aware vision-inertial localization for FTC robots.\par}
+
+\vspace{0.45cm}
+{\small\color{muted}
+\textbf{\color{ink}FTC Team \#25577 Zaganos} \quad$\cdot$\quad Public Open-Source Release (MIT License)\\
+Revision: December 27, 2026 \quad$\cdot$\quad Live Interactive Labs: \href{https://boobuzz.tunapro.xyz/}{boobuzz.tunapro.xyz}
+}
+
+\vspace{0.75cm}
+
+\noindent
+\kpicell{Flywheel Burst (Desk)}{159.9 ms}{+6.5\,RPM ov (\code{RecoveryFSA}), 59.2\,ms faster than Baseline FSA; 167\,ms Dec 19 real robot}
+\hfill
+\kpicell{Turret 90$^\circ$ / 180$^\circ$}{0.44 / 0.67 s}{0.00$^\circ$ ov DC desk (0.49\,s CR); 0.95--1.23\,s Dec 19 real CR turret}
+\hfill
+\kpicell{Messi7 Match MC}{91.26\%}{3-error hit rate vs 88.37\% legacy M7; 0.0018\,ms 3D SOTM solve}
+\hfill
+\kpicell{Pure-Java Desk Tests}{127 / 127}{4 zero-Gradle suites, Java 8 \code{-Werror}, 0 NaN/Inf across all modules}
+
+\vspace{0.65cm}
+
+\begin{warnstrip}{Validation Status Banner (December 27, 2026 -- Please Read Before Deploying)}
+\textbf{Competition-verified baseline (December 19, 2026):} The 6-phase shooter autotuner, FSA+HMM flywheel controller, CR-servo cascade+DOB turret controller, and 3D RK4 ballistics table were verified on hardware in December 19 competition matches.\\[4pt]
+\textbf{Hardware-untested upgrades (December 24--27, 2026):} The latest software release in this repository --- including \code{RecoveryFSA} default-ON with cold-spinup and moderate-deficit \code{pBall} fixes, \code{FsaTurretCore} C1 \code{Linear-Sqrt} + \code{TurretFfModel} BIC selection + 1.0\,s DOB saturation fault alert, \code{Messi7} 3-error robust \code{FIT\_A} table generation, \code{AdaptiveEkf} 4-factor Limelight localizer, Total Recovery \code{Simple PIDF} fallbacks, and Tunar Stage 5 \code{FAULT\_TEST} stages --- has \textbf{NOT yet been tested on physical hardware}. All December 24--27 upgrades are currently validated on recorded competition replays and deterministic pure-Java desk simulations while we complete our new robot build.
+\end{warnstrip}
+
+\vspace{0.25cm}
+
+\begin{notebox}{Why "Tunar"?}
+Our automated system-identification and tuning OpModes (\code{ShooterTunar}, \code{BallTunar}, \code{TurretTunar}, \code{TurretGyroTunar}) are named \textbf{Tunar} after our software lead, Tuna. Every Tunar writes portable JSON gains to \code{/sdcard/FIRST/tunar/} and diagnostic CSV logs that any FTC team can upload directly to our browser labs at \href{https://boobuzz.tunapro.xyz/}{boobuzz.tunapro.xyz} to inspect plant fit and compare controllers on their own robot.
+\end{notebox}
+
+\vfill
+{\color{rulelight}\rule{\linewidth}{0.6pt}}\par\vspace{5pt}
+{\footnotesize\color{muted}FTC Team \#25577 Zaganos \hfill Source: \code{whitepaper/whitepaper.tex} \quad$\cdot$\quad \href{https://boobuzz.tunapro.xyz/docs/}{boobuzz.tunapro.xyz/docs/}}
+
+% =========================================================================
+% TABLE OF CONTENTS
+% =========================================================================
+\newpage
+{\setlength{\parskip}{0.20em}\setstretch{0.98}\tableofcontents}
+
+\vspace{0.45cm}
+\begin{notebox}{Interactive Web Labs (Custom CSV Upload Supported)}
+\begin{tabularx}{\linewidth}{@{}L{3.1cm}L{5.1cm}Y@{}}
+\textbf{Lab} & \textbf{URL} & \textbf{What Any FTC Team Can Do} \\
+\midrule
+Shooter Lab & \href{https://boobuzz.tunapro.xyz/shooter/}{boobuzz.tunapro.xyz/shooter/} & Upload \code{ShooterTunar} / \code{BallTunar} CSVs, inspect dead time $L$ and $b_0$, compare FSA vs PIDF. \\
+Turret Lab & \href{https://boobuzz.tunapro.xyz/turret/}{boobuzz.tunapro.xyz/turret/} & Upload \code{TurretTunar} CSVs, compare \code{LINEAR} vs \code{RATIONAL} FF and Cascade+DOB vs Simple PIDF. \\
+Messi7 Shot Lab & \href{https://boobuzz.tunapro.xyz/shot/}{boobuzz.tunapro.xyz/shot/} & Upload calibration shots, fit 3D drag/launch physics, inspect 3-error Monte Carlo hit surfaces. \\
+Match Replay & \href{https://boobuzz.tunapro.xyz/matches/}{boobuzz.tunapro.xyz/matches/} & Inspect recorded match telemetry, flywheel bursts, turret tracking, and EKF pose replays. \\
+Auto Studio & \href{https://boobuzz.tunapro.xyz/auto/}{boobuzz.tunapro.xyz/auto/} & Visual autonomous path and shot-sequence explorer. \\
+Engineering Docs & \href{https://boobuzz.tunapro.xyz/docs/}{boobuzz.tunapro.xyz/docs/} & Complete guides, tuning checklists, and links to all open-source modules. \\
+\end{tabularx}
+\end{notebox}
+
+% =========================================================================
+% SECTION 1: SYSTEM ARCHITECTURE
+% =========================================================================
+\newpage
+\section{Problem Statement \& Modular Architecture}
+
+Modern FTC shooting robots face four tightly coupled real-time control problems on a constrained REV Control Hub (20--50\,Hz loop rate, 12\,V nominal battery sagging below 9\,V under load, and I2C/PWM transport delays of 40--80\,ms):
+\begin{enumerate}
+    \item \textbf{Flywheel dead-time instability and burst sag:} Plain PIDF oscillates when transport delay $L \approx 40\text{--}60$\,ms is comparable to the closed-loop time constant, and suffers either sluggish recovery or $+30\text{--}70$\,RPM post-shot overshoot during rapid 4-ball bursts. Hardware faults (such as a thrown belt on a dual-motor flywheel) break nominal model-based predictors unless detected and repaired online.
+    \item \textbf{Nonlinear turret actuation and chassis-spin lag:} Continuous-rotation (CR) servos exhibit large deadbands, asymmetric saturation curves, and 70--80\,ms command delay; geared DC turrets require overshoot-free large slews and fast chassis angular-rate rejection ($-\omega_{\text{robot}}$) during shoot-on-the-move (SOTM).
+    \item \textbf{Fragile ballistic lookup tables:} Tuning a hood curve solely for nominal stationary RPM margin ignores coupled field dispersion in flywheel speed ($\pm 25$\,RPM), launch angle ($\pm 1.5^\circ$), and range estimation ($\pm 2.0$\,in), costing 3--5 percentage points of real match accuracy.
+    \item \textbf{Odometry glitches and collision slip:} goBILDA Pinpoint I2C reads occasionally emit \code{(0,0,0)} dropouts or frozen frames, while defensive collisions create sudden heading and translation offsets that raw odometry never recovers from --- yet naive vision resets inject jitter or corrupt heading when only 1 AprilTag is visible.
+\end{enumerate}
+
+\subsection{Pure-Java Core + Thin FTC Wrapper Separation}
+
+Every module in \code{boobuzz-control-pub} separates deterministic control math (pure Java 8, zero Android/FTC SDK imports, zero external JSON libraries) from a thin hardware wrapper and standalone OpMode. This guarantees that the exact bytecode compiled by \code{javac --release 8 -Xlint:all -Werror} in our desktop unit and replay tests runs unmodified on the Control Hub.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=0.8cm and 1.35cm]
+    \node[surfbox, minimum width=3.1cm] (sens) {\textbf{Sensors}\\{\scriptsize Pinpoint + Limelight 3A}};
+    \node[accentbox, right=1.45cm of sens, minimum width=3.5cm] (loc) {\textbf{1. Localizer}\\{\scriptsize \code{PoseGuard} + \code{AdaptiveEkf}}};
+    \node[accentbox, right=1.45cm of loc, minimum width=3.3cm] (shot) {\textbf{2. Shot Engine}\\{\scriptsize \code{Messi7Engine} (M7ST v1)}};
+
+    \node[nodebox, below=1.25cm of sens, minimum width=3.1cm] (tunar) {\textbf{Offline Tunars}\\{\scriptsize JSON $\to$ Hub, CSV $\to$ Web}};
+    \node[accentbox, below=1.25cm of loc, minimum width=3.5cm] (sh) {\textbf{3. Flywheel Control}\\{\scriptsize \code{FsaShooterCore} (FSA+HMM)}};
+    \node[accentbox, below=1.25cm of shot, minimum width=3.3cm] (tu) {\textbf{4. Turret Control}\\{\scriptsize \code{FsaTurretCore} (C1+DOB)}};
+
+    \draw[b_arr] (sens.east) -- node[above, font=\scriptsize, text=muted] {raw, tags} (loc.west);
+    \draw[b_arr] (loc.east) -- node[above, font=\scriptsize, text=muted] {$(x,y,\theta,v)$} (shot.west);
+    \draw[b_arr] (shot.south) -- ++(0,-0.48) -| node[pos=0.20, below, font=\scriptsize, text=muted] {RPM*} (sh.north);
+    \draw[b_arr] (shot.south) -- node[right, pos=0.68, font=\scriptsize, text=muted] {yaw*, hood*} (tu.north);
+    \draw[arr] (loc.south) -- ++(0,-0.22) -| node[pos=0.72, above, font=\scriptsize, text=muted] {$-\omega_{\text{robot}}$} ([xshift=-0.85cm]tu.north);
+    \draw[d_arr] (tunar.east) -- node[above, font=\scriptsize, text=muted] {JSON} (sh.west);
+    \draw[d_arr] (tunar.south) -- ++(0,-0.32) -| node[pos=0.25, below, font=\scriptsize, text=muted] {turret JSON} (tu.south);
+\end{tikzpicture}
+\caption{End-to-end data flow across the four standalone modules. Each module can be adopted independently without importing any of the others.}
+\label{fig:arch}
+\end{figure}
+
+% =========================================================================
+% SECTION 2: SHOOTER MODULE
+% =========================================================================
+\newpage
+\section{Flywheel Control (\code{shooter/}): FSA + Erlang HMM + RecoveryFSA}
+
+\subsection{Identified Plant Model \& Voltage Compensation}
+
+At operating speed, a flywheel driven in \code{RUN\_WITHOUT\_ENCODER} + \code{FLOAT} mode obeys a first-order affine plant with pure input transport delay $L$:
+\begin{equation}
+\dot{\omega}(t) = b_0\,\bigl(u_{\text{eff}}(t - L) - u_{\text{ff}}(\omega)\bigr), \qquad u_{\text{ff}}(\omega) = k_S + k_V\,\omega,
+\end{equation}
+where $b_0$ is the acceleration gain (RPM/s per 12\,V-equivalent command unit), $L$ is the end-to-end loop + REV firmware + motor dead time (typically 40--60\,ms), and $\tau$ is the free-coast decay constant. Battery compensation scales \textbf{feedforward only} by $12 / V_{\text{bat}}$ using fast voltage reads while skipping REV Servo Hubs (\code{selectVoltageSensor} filters for motor-carrying hubs), preventing 250\,ms cached voltage lags from destabilizing the feedback loop.
+
+\subsection{Finite-Spectrum Assignment \& 10-State Erlang HMM}
+
+To eliminate delay-induced phase lag, \code{FsaShooterCore} maintains a ring buffer of timestamped applied commands and predicts speed forward by $L$:
+\begin{equation}
+\hat{\omega}(t + L) = \omega(t) + b_0 \int_{t-L}^{t} \bigl(u(\sigma) - u_{\text{ff}}(\omega)\bigr)\,d\sigma.
+\end{equation}
+Closing PI feedback on $e_{\text{pred}} = \omega^* - \hat{\omega}(t + L)$ removes dead-time oscillation while keeping steady-state error near zero.
+
+During a ball shot, an unmodeled impulsive load steals angular momentum ($\Delta\omega = \Delta L / J \propto b_0$). Naive predictors mistake the resulting command spike for excess acceleration and pull power back too late, causing $+30\text{--}70$\,RPM overshoot on light wheels. \code{FsaShooterCore} solves this causally using a \textbf{10-state Erlang HMM} (calm state + 9 sequential ball-contact phases) driven by innovation residuals and a physics-scaled ball-drop prior ($0.024\,b_0$, clamped to $[45, 260]$\,RPM):
+\begin{itemize}
+    \item \textbf{DelayAligned WriteStamp attenuation:} Only ring-buffer commands at age $[L, L + \Delta t]$ that physically overlapped the ball contact are attenuated, preventing overshoot without sacrificing burst recovery.
+    \item \textbf{Cold-spinup \& moderate-deficit \code{pBall} fix (Dec 27):} Large setpoint ramps and moderate steady deficits are gated out of ball likelihood updates, and \code{BALL\_INHIBIT\_SEC = 0.45\,s} suppresses false double-triggers between consecutive shots.
+\end{itemize}
+
+\subsection{RecoveryFSA (Default ON) \& Total Recovery \code{Simple PIDF}}
+
+In December 19 playoffs, losing one of two drive belts reduced true $b_0$ by $\sim 50\%$, driving nominal FSA into a 5.5\,Hz limit cycle. \code{FsaShooterCore} now runs \textbf{RecoveryFSA enabled by default}:
+\begin{enumerate}
+    \item A decoupled fault monitor confirms sustained torque loss after \code{1.0\,s} (\code{isFaultConfirmed()}) while producing zero false faults during normal bursts or battery sag.
+    \item Once confirmed, online adaptive estimates $(\hat{u}_{\text{bias}}, \hat{b}_0)$ repair the FSA model automatically (converging within $\sim 1.7$\,s to $\le 10.4$\,RPM steady error with $+0.0$\,RPM overshoot on a 1200\,RPM sabotaged-FF fault, and recovering a 50\% cold-spinup belt break to $\le 4.7$\,RPM).
+    \item \textbf{Total Recovery \code{Simple PIDF}:} Calling \code{setSimplePidfMode(true)} instantly switches to a model-free PI + static FF backup controller with zero dead-time predictor reliance, giving teams a one-button emergency fallback in matches.
+\end{enumerate}
+
+\subsection{2-Stage Tunar Workflow \& Stage 5 \code{FAULT\_TEST}}
+
+Running \code{ShooterTunarOpMode} (~60\,s, no balls needed) executes: (0) \code{MOTOR} polarity/encoder check, (1) \code{FF} steady-state $(k_S, k_V)$ sweep, (2) \code{PLANT} step/coast identification $(L, b_0, \tau)$, (3) \code{NOISE} floor measurement, (4) \code{VALIDATE} synthetic drop shootout, and (5) \textbf{\code{FAULT\_TEST}} --- an in-memory sabotaged-FF A/B test comparing \code{RecoveryFSA} against \code{Simple PIDF} without overwriting the saved JSON. Optional \code{BallTunarOpMode} refines ball drop/duration in place with 3--5 real shots.
+
+\begin{coderef}{shooter/}
+Drop-in: \code{shooter/dropin/\{FsaShooterCore, FsaShooter, ShooterTunarOpMode, BallTunarOpMode\}.java} (0 warnings on FTC SDK 12.0.0). Zero-Gradle desk suite: \code{./shooter/tests/run\_java\_tests.sh} (\textbf{42/42 PASS}, 0 NaN/Inf).
+\end{coderef}
+
+% =========================================================================
+% SECTION 3: TURRET MODULE
+% =========================================================================
+\section{Turret Control (\code{turret/}): Cascade Linear-Sqrt + ESO/DOB + BIC FF}
+
+\subsection{Actuator-Agnostic \code{TurretFfModel} (LINEAR vs RATIONAL BIC)}
+
+FTC turrets use either geared DC motors (nearly linear voltage-to-velocity) or continuous-rotation (CR) servos (deadband stiction cliff + strong high-speed saturation). Fitting a 3-parameter rational curve to a DC motor overfits noise, whereas fitting a line to a CR servo leaves $>20\%$ velocity error. \code{TurretFfModel} eliminates hand selection via \textbf{Bayesian Information Criterion (BIC) + Gall's Law}:
+\begin{equation}
+u_{\text{lin}}(\omega) = s(\omega)\,k_S + k_V\,\omega, \qquad
+u_{\text{rat}}(\omega) = s(\omega)\,k_S + \frac{k_V\,\omega}{1 - c\,|\omega|}.
+\end{equation}
+Legacy \code{POWER} curves are removed completely. \code{LINEAR} is preferred by default unless \code{RATIONAL} beats it decisively in BIC. On an Axon CR servo desk model, \code{RATIONAL} reduces velocity-prediction RMSE by \textbf{50.3$\times$} over \code{LINEAR}; on a DC turret, BIC cleanly selects \code{LINEAR}. An optional gyroscopic friction-coupling stage (\code{TurretGyroTunarOpMode}) models flywheel-spin friction shift when a high-inertia shooter is turret-mounted.
+
+\subsection{C1 \code{Linear-Sqrt} Outer Loop, 2-State ESO/DOB \& Safety}
+
+\code{FsaTurretCore} runs a cascaded architecture with pure-Java zero-allocation execution:
+\begin{itemize}
+    \item \textbf{C1 \code{Linear-Sqrt} outer loop:} Switches smoothly from linear proportional error near target ($|e| \le e_{\text{lin}}$) to square-root deceleration ($\sqrt{2\,a_{\max}|e|}$) for large slews, eliminating step overshoot without trapezoidal state-machine resets (DC desk: 90$^\circ$ in \code{0.439\,s} / \code{0.00$^\circ$} ov; 180$^\circ$ in \code{0.674\,s} / \code{0.00$^\circ$} ov; CR desk: 90$^\circ$ in \code{0.489\,s} / \code{0.03$^\circ$} ov).
+    \item \textbf{Chassis rate feedforward ($-\omega_{\text{robot}}$):} Injecting measured chassis yaw rate directly into the velocity reference reduces peak tracking error during a 180$^\circ$/s chassis spin from \code{21.90$^\circ$} down to \code{0.180$^\circ$}.
+    \item \textbf{Derivative-free 2-state ESO/DOB:} Estimates lumped disturbance torque/friction without differentiating noisy encoders. In a 1-of-2 dead CR-servo fault test, ESO/DOB holds \code{0.03$^\circ$} steady error versus \code{4.72$^\circ$} for PIDF. Sustained DOB saturation triggers a fault alert after \code{1.0\,s} (fires at \code{1.09\,s}, auto-clears at \code{2.21\,s} when load clears).
+    \item \textbf{Total Recovery \code{Simple Pos PIDF} \& Cable-Rip Guard:} Runtime toggle switches to simple position PIDF; software limits + hard-abort bounds + DC-only $12/V_{\text{bat}}$ scaling protect cables and servos (CR servos receive regulated 5--6\,V BEC power and must never be scaled by battery voltage).
+\end{itemize}
+
+\begin{warnstrip}{Critical Hardware Safety Rule for \code{TurretTunarOpMode}}
+Before running \code{TurretTunarOpMode} on any robot, set \code{SAFE\_SWEEP\_BOUND\_DEG} and \code{HARD\_ABORT\_BOUND\_DEG} strictly inside your physical cable stops and verify hood clearance. Never run default wide sweep bounds on a constrained turret.
+\end{warnstrip}
+
+\begin{coderef}{turret/}
+Drop-in: \code{turret/dropin/\{TurretFfModel, FsaTurretCore, FsaTurret, TurretTunarOpMode, TurretGyroTunarOpMode\}.java} (0 warnings on FTC SDK 12.0.0). Zero-Gradle 1\,kHz desk suite: \code{./turret/tests/run\_turret\_tests.sh} (\textbf{50/50 PASS}, 0 NaN/Inf).
+\end{coderef}
+
+% =========================================================================
+% SECTION 4: SHOT ENGINE (MESSI7)
+% =========================================================================
+\section{3D Robust Ballistics (\code{shot-engine/}): \code{Messi7}}
+
+\subsection{3D RK4 Physics \& Hermite Target-Plane Crossing}
+
+The shot engine sits cleanly above the flywheel and turret controllers behind a single \code{ShotEngine} interface. Offline, \code{Messi7TableGen} integrates 3D projectile trajectories under gravity and quadratic air drag ($\mathbf{a} = \mathbf{g} - c_d\|\mathbf{v}\|\mathbf{v}$) via 4th-order Runge-Kutta (RK4), locating exact crossing of the tilted target plane with cubic Hermite interpolation. Against a $\Delta t = 0.0001$\,s truth integrator, \code{Check 0} achieves \code{0.000001\,RPM} error; across 200 interior half-cells, \code{Check 1} achieves mean \code{0.1278\,in} (max \code{0.4910\,in}) spatial error.
+
+\subsection{Why \code{Messi7} Beats Nominal-Margin Tables}
+
+Legacy lookup generators (such as our earlier Dec 19 M7 curve) pick the optimal hood position \code{hoodOpt(d)} at each distance by maximizing the nominal stationary RPM window width $\text{RPM}_{\max} - \text{RPM}_{\min}$. That metric ignores angular and range sensitivity: a flatter trajectory can have a wide RPM window yet miss heavily when the robot pose is off by 2\,in or the hood flexes by 1.5$^\circ$.
+
+\code{Messi7} selects \code{hoodOpt(d)} using \textbf{3-error robust Monte Carlo scoring} over simultaneous Gaussian perturbations ($\sigma_{\text{RPM}} = 25$\,RPM, $\sigma_\theta = 1.5^\circ$, $\sigma_d = 2.0$\,in) with a monotonicity constraint across range, storing the compact \code{M7ST v1} binary table (\code{524,656\,B}, $91 \times 20 \times 18$ grid). At runtime, \code{Messi7Engine} solves full 3D Shoot-on-the-Move (SOTM) via iterative time-of-flight lead and trilinear interpolation in \textbf{0.0018\,ms} per call (\code{Check 2}: 23/23 valid 3D SOTM cases, max $|\text{err}_s| = 0.2146$\,in, max $|\text{err}_y| = 0.0000$\,in).
+
+\begin{table}[H]
+\centering
+\caption{3-Error Monte Carlo hit-rate comparison (\code{Messi7} vs legacy M7 baseline on identical \code{FIT\_A} physics grid, 200 Common Random Numbers draws per distance across 20--110\,in).}
+\begin{tabularx}{\linewidth}{@{}L{4.8cm}R{2.3cm}R{2.3cm}R{2.3cm}Y@{}}
+\toprule
+\textbf{Dispersion Profile} & \textbf{M7 All} & \textbf{Messi7 All} & \textbf{Messi7 Mid} & \textbf{Gain} \\
+\midrule
+Match ($\pm 25$\,RPM, $\pm 1.5^\circ$, $\pm 2.0$\,in) & 88.37\% & \textbf{91.26\%} & \textbf{97.21\%} & \textcolor{good}{\textbf{+2.89\,pp}} (and 1 extra close range) \\
+Harsh ($\pm 40$\,RPM, $\pm 2.5^\circ$, $\pm 3.0$\,in) & 69.89\% & \textbf{72.29\%} & \textbf{78.94\%} & \textcolor{good}{\textbf{+2.40\,pp}} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{coderef}{shot-engine/}
+Pure Java 8: \code{shot-engine/java/\{ShotEngine, ShotTableM7, Messi7Engine, Messi7TableGen\}.java} + sample \code{shot-engine/data/messi7\_shot\_table.bin}. Always regenerate for your own robot geometry and empirical calibration shots! Verification: \code{./shot-engine/tests/run\_shot\_engine\_tests.sh} (\textbf{16/16 PASS}, byte-for-byte reproducible).
+\end{coderef}
+
+% =========================================================================
+% SECTION 5: LOCALIZER MODULE
+% =========================================================================
+\section{Collision-Aware Localization (\code{localizer/}): \code{PoseGuard} + \code{AdaptiveEkf}}
+
+\subsection{I2C Glitch Filtering (\code{PoseGuard})}
+
+Before odometry ever reaches the EKF or Pedro Pathing's follower, \code{PoseGuard} rejects hardware faults observed on real Control Hub I2C logs: single-sample \code{(0,0,0)} \code{NOT\_READY} dropouts, frozen \code{FAULT\_BAD\_READ} repeats, off-field coordinates, impossible kinematic jumps, and mid-match Pinpoint reboots. After any reject, \code{PoseGuard} coasts on the last clean velocity for up to \code{0.35\,s} (\code{COAST}) before asserting \code{LOST}, and requires \textbf{3 consecutive mutually consistent clean samples} to re-lock (never force-accepting a bad read). It also verifies every \code{setPose} write against subsequent \code{READY} frames and requests automatic rewrites if an I2C write is dropped.
+
+\subsection{3-State Adaptive EKF with 3-Channel Q \& 4-Factor Limelight R}
+
+\code{AdaptiveEkf} estimates $\mathbf{x} = [x, y, \theta]^T$ in Pedro Pathing field coordinates using pure Java 8 with zero per-loop heap allocations:
+\begin{itemize}
+    \item \textbf{Delta-based SE(2) predict:} Rotates guarded Pinpoint increments into the EKF heading frame; vision updates \textbf{never} write back to Pinpoint over I2C, eliminating bus stalls and reset glitches.
+    \item \textbf{64-entry latency ring buffer ($\sim 1.3$\,s at 50\,Hz):} Evaluates every Limelight frame at its true capture instant $t_{\text{cap}} = t_{\text{now}} - \text{clamp}(t_{\text{cap}} + t_{\text{tgt}} + t_{\text{stale}} + 5\,\text{ms},\, 0,\, 250\,\text{ms})$, rejecting frames captured before \code{resetPose}.
+    \item \textbf{3-Channel Adaptive Covariance Inflation ($Q$):}
+    \begin{enumerate}
+        \item \emph{Ch1 (\code{PoseGuard} health):} Soft-inflates on \code{COAST} ($\le 4.5$\,in), hard-inflates on \code{LOST} ($+15$\,in / $+20^\circ$).
+        \item \emph{Ch2 (80\,ms kinematic impact detector):} Triggers soft inflation when $|\Delta\mathbf{v}|/\Delta t > 480$\,in/s$^2$ or $|\Delta\omega|/\Delta t > 3000^\circ$/s$^2$ (0.4\,s cooldown).
+        \item \emph{Ch3 (2-frame mutual-agreement moving CUSUM):} Rejects 100\% of single large vision outliers; if two consecutive rejected 2+tag M3a frames (0.06--0.80\,s apart) agree with each other after rotating intervening odometry into the candidate heading frame, the filter hard-inflates and snaps cleanly (desk: recovers $+25$\,in / $+45^\circ$ silent collision while driving at 35\,in/s to \code{0.53\,in} / \code{0.14$^\circ$}).
+    \end{enumerate}
+    \item \textbf{4-Factor Adaptive Measurement Noise ($R$):} Scales Limelight $\sigma_{xy}$ and $\sigma_\theta$ smoothly across (1) \emph{tag count} ($1\text{t}=2.2$\,in, $2\text{t}=1.2$\,in, $3+\text{t}=0.90$\,in), (2) \emph{tag distance} (quadratic above 1.5\,m, capped $3\times$), (3) \emph{camera frame edge/corner fraction} (quadratic above 0.50, capped $3\times$), and (4) \emph{recent chassis speed} ($\sim 150$\,ms exponential decay of peak linear and angular velocity).
+    \item \textbf{1-Tag M3g Heading Freeze:} When only 1 HIVE tag is visible (and height $-y_{\text{rs}}$ unambiguously resolves UP $\ge 1.18$\,m or DOWN $\le 0.98$\,m), the filter updates XY using gyro-locked M3g while strictly zeroing the heading Kalman gain row so cross-covariance $P_{02}, P_{12}$ never corrupts $\theta$ or $P_{22}$ ($\Delta\theta = 0.00$, $\Delta\sigma_\theta = 0.00$).
+\end{itemize}
+
+\begin{coderef}{localizer/}
+Pure Java 8 core: \code{localizer/java/\{PoseGuard, AdaptiveEkf\}.java}. FTC SDK 12 + Pedro Pathing 3 integration: \code{localizer/java/\{LimelightPose, EkfLocalizer\}.java} (0 warnings on FTC SDK 12 + Pedro 3.0.2). Zero-Gradle desk suite: \code{./localizer/tests/run\_localizer\_tests.sh} (\textbf{19/19 PASS}, 0 NaN/Inf over 10,000 adversarial steps).
+\end{coderef}
+
+% =========================================================================
+% SECTION 6: HONEST VALIDATION, SAFETY & ADOPTION
+% =========================================================================
+\section{Honest Validation Matrix, Safety Guardrails \& Adoption}
+
+\subsection{Real Hardware (Dec 19) vs. Desk/Replay Validation (Dec 27)}
+
+\begin{table}[H]
+\centering
+\caption{Clear separation between physical match evidence (Dec 19) and hardware-untested desk/replay verification (Dec 27).}
+\begin{tabularx}{\linewidth}{@{}L{2.5cm}L{4.8cm}Y@{}}
+\toprule
+\textbf{Module} & \textbf{Dec 19 Match-Verified Baseline} & \textbf{Dec 24--27 Upgrades (Hardware-Untested)} \\
+\midrule
+\textbf{Shooter} & 167\,ms synthetic recovery vs 479--803\,ms Lambda PI; $-0.5$ to $-10.7$\,RPM mean error across 126 qual shots down to 8.56\,V sag. & \code{RecoveryFSA} default-ON (1.0\,s confirm), cold-spinup/moderate-deficit \code{pBall} fix, \code{Simple PIDF}, Stage 5 \code{FAULT\_TEST}. Desk: \textbf{42/42 PASS}, 159.9\,ms (+6.5\,RPM ov). \\
+\textbf{Turret} & CR-servo cascade+DOB + rational FF: 0.95--1.23\,s on 170$^\circ$--217$^\circ$ live steps, 0.00$^\circ$--0.05$^\circ$ overshoot. & \code{FsaTurretCore} C1 \code{Linear-Sqrt}, \code{TurretFfModel} BIC + Gall's Law, 1.0\,s DOB alert, DC+CR unified drop-in, \code{Simple Pos PIDF}, Stage 5 \code{FAULT\_TEST}. Desk: \textbf{50/50 PASS}. \\
+\textbf{Shot Engine} & 3D RK4 binary table (\code{M7}) verified in Dec 19 competition matches. & \code{Messi7} 3-error robust \code{FIT\_A} table (+2.89\,pp Match MC, +2.40\,pp Harsh MC over M7). Desk: \textbf{16/16 PASS}, 0.0018\,ms SOTM. \\
+\textbf{Localizer} & \code{PoseGuard} + passive \code{LimelightPose} watcher logged across 24 sessions. & \code{AdaptiveEkf} (3-ch Q, 4-factor R, 1-tag M3g heading freeze) + Pedro 3 \code{EkfLocalizer}. Desk: \textbf{19/19 PASS}, 0 NaN/Inf. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Mandatory Hardware Safety Checklist}
+
+\begin{enumerate}
+    \item \textbf{Bulk caching:} Enable \code{LynxModule.BulkCachingMode.AUTO} in \code{init()} (or call \code{hub.clearBulkCache()} once per \code{loop()} in \code{MANUAL} mode). Frozen encoder reads break dead-time predictors.
+    \item \textbf{Skip Servo Hubs for voltage sensing:} Always use \code{FsaShooter.selectVoltageSensor(hardwareMap)} / \code{FsaTurret.selectVoltageSensor(hardwareMap)} so a Servo Hub does not report rail voltage instead of battery voltage.
+    \item \textbf{Never copy another team's JSON gains or \code{.bin} table:} Run \code{ShooterTunarOpMode}, \code{TurretTunarOpMode}, and \code{Messi7TableGen} on your own robot.
+    \item \textbf{Turret physical limits first:} Set \code{SAFE\_SWEEP\_BOUND\_DEG} and \code{HARD\_ABORT\_BOUND\_DEG} inside cable stops before running \code{TurretTunarOpMode}, and keep \code{EkfLocalizer.allowInAuto = false} until validated on your field.
+\end{enumerate}
+
+\subsection{Limitations \& Next Steps}
+
+All December 24--27 upgrades are mathematically verified and regression-tested across 127 deterministic pure-Java assertions plus recorded match replays, but \textbf{desk tests cannot catch real mechanical wear, new I2C bus contention, or camera mounting vibration}. As soon as our new physical robot is assembled, we will run full Stage 0--5 Tunar sweeps, verify Stage 5 \code{FAULT\_TEST} on real hardware, validate live \code{Messi7} scoring rates, and publish updated physical telemetry directly to \href{https://boobuzz.tunapro.xyz/}{boobuzz.tunapro.xyz}.
+
+\end{document}

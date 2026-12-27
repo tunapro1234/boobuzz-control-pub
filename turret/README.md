@@ -1,62 +1,76 @@
-# CR-Servo Turret — Smith Predictor + DOB, Asymmetric Rational FF & 5-Phase `TurretTunar`
+# Turret Control (`turret/`) — Cascade Linear-Sqrt + ESO/DOB + BIC FF
 
-Live interactive guide: https://boobuzz.tunapro.xyz/docs/turret/
+Standalone drop-in turret controller (`TurretFfModel` + `FsaTurretCore` + `FsaTurret`) supporting **both DC motors and continuous-rotation (CR) servos**, paired with 2-stage automated Tunars (`TurretTunarOpMode` + optional `TurretGyroTunarOpMode`). Zero external dependencies, compiles with **0 warnings against FTC SDK 12.0.0**.
 
-> **REFERENCE CODE ONLY — NOT DROP-IN STANDALONE:**
-> Everything in `turret/java/` is Team #25577 ZAĞANOS's reference TeamCode tailored specifically to **continuous-rotation (CR) servo** turrets. It will **not** compile standalone until you replace or stub the ZAĞANOS team-specific classes listed below.
-
-> **CRITICAL SAFETY WARNING — SET PHYSICAL SOFT STOPS BEFORE RUNNING!**
-> **`TurretTunarCore` defaults to wide sweep limits (`±180°`, abort at `±190°`) and runs open-loop sweeps up to `1.0` servo power.**
-> **You MUST set your robot's physical soft stops (`Turret.minDeg`/`maxDeg` and `TurretTunarCore`'s `RUN_END`, `HOLD_MAX`, `ABORT_DEG`, `START`) and clear any hood/cable obstructions BEFORE running — otherwise you WILL rip cables or smash mechanical hard stops!**
+> **Live Turret Lab (Upload Your Tunar CSVs):** [`https://boobuzz.tunapro.xyz/turret/`](https://boobuzz.tunapro.xyz/turret/) · **Whitepaper:** [`../WHITEPAPER.pdf`](../WHITEPAPER.pdf)
 
 ---
 
-## Team-Specific Dependencies to Replace / Stub (`turret/java/`)
-
-If you port `turret/java/` into your own `TeamCode`, here are the exact non-SDK classes imported by each file:
-
-| File | Team-Specific Imports to Replace / Stub / Remove |
-|---|---|
-| [`Turret.java`](java/Turret.java) | `com.bylazar.configurables.annotations.Configurable` (Panels annotation — remove if unused), `config.RobotConstants` (hardware names & `TURRET_MIN_DEG`/`TURRET_MAX_DEG` soft stops), `config.CodeOnly`, `config.Doc` (web-UI metadata annotations — delete), `subsystems.TurretSwitch` (optional magnetic switch wrapper — stub or remove) |
-| [`TurretTunarCore.java`](java/TurretTunarCore.java) | `config.RobotConstants` (`RUN_END`, `ABORT_DEG`, `HOLD_MAX`, `START` sweep bounds — **replace with YOUR physical limits!**), `config.CodeOnly`, `config.Doc` (delete), `subsystems.simple.Turret` |
-| [`TurretTunar.java`](java/TurretTunar.java) | `Configurable`, `config.RobotConstants`, `config.Commands`, `config.Settings` (ZAĞANOS HTTP remote commands & JSON persistence — replace with standard telemetry/file save), `robot.Hubs` (replace with `LynxModule.BulkCachingMode.AUTO`), `robot.Tele` (replace with standard `telemetry`), `subsystems.FlowerIntake`, `subsystems.Hood`, `subsystems.Shooter` (replace with your own subsystems or stub `TurretTunarCore.Wheel`) |
+> **Honest Validation Status (2026-12-27)**
+> - **Dec 19 competition-verified baseline:** CR-servo cascade+DOB + rational FF turret control was verified in Dec 19 competition matches (`0.95–1.23 s` on `170°–217°` live steps, `0.00°–0.05°` overshoot).
+> - **As of 2026-12-27 (Hardware-Untested):** Dec 24–27 upgrades (`FsaTurretCore` C1 `Linear-Sqrt` outer loop, `TurretFfModel` `LINEAR` vs `RATIONAL` BIC + Gall's Law + gyro coupling, `1.0 s` DOB saturation fault alert, Total Recovery `Simple Pos PIDF`, unified DC & CR drop-in wrapper, and Stage 5 `FAULT_TEST`) have **NOT yet been tested on physical hardware** — currently validated on recorded replays and deterministic 1 kHz desk simulations while waiting for our new robot build.
 
 ---
 
-## Why Classic PID Fails on a CR-Servo Turret
-1. **`74–78 ms` loop + servo dead time** (`L`), causing `±2–5°` limit cycles under standard proportional gains.
-2. **Severe stiction cliff & directional asymmetry** (`0 → 128 °/s` jump just past breakaway; `kS+ ≈ 0.046–0.052` vs `kS- ≈ 0.063–0.064`).
-3. **`83.6 ms` mechanical coast** (`coastSec`) after power cut, causing overshoot unless anticipated with early `coastCut` braking.
+> **CRITICAL SAFETY WARNING — Set Physical Soft Stops FIRST**
+> Before running `TurretTunarOpMode` on any robot, set `SAFE_SWEEP_BOUND_DEG` and `HARD_ABORT_BOUND_DEG` strictly inside your physical cable-wrap / hard-stop limits, and verify your hood clears the turret across the entire sweep. Never run a turret Tunar with unverified bounds.
 
 ---
 
-## Reference Java Source (`turret/java/`)
-- [`Turret.java`](java/Turret.java) — Deployed CR-servo controller combining:
-  - **Asymmetric Rational Feedforward** (`p(v) = kS + v / (a - b·v)`, separate `+` and `-` branches)
-  - **Smith Predictor** compensating `74–78 ms` transport delay + **Disturbance Observer (DOB)** rejecting unmodeled friction without integral windup
-  - **Early `coastCut` braking**, **`±1.88°` HOLD deadband** (`0.75 × 2.5°` shot gate), and chassis angular-rate feedforward (`-ω_robot`) for Shoot-on-the-Move (SOTM)
-  - Software limit protection and stall detection
-- [`TurretTunarCore.java`](java/TurretTunarCore.java) — **5-phase automated on-robot Turret Tunar** (plus `SERVO` pre-check and `AB` testing):
-  1. Bidirectional open-loop FF sweep (`+` / `-` Rational vs Table LOOCV fit)
-  2. Velocity-loop gain sweep (`velKP`) & 10× coast-down measurements (`coastSec`)
-  3. Dead-time & Smith-model identification
-  4. Closed-loop large-step position sweep (`+90° ↔ -90°`) scoring settle time, overshoot, and creep
-  5. Live verification & automatic parameter export
-- [`TurretTunar.java`](java/TurretTunar.java) — FTC OpMode wrapper for `TurretTunarCore`.
+## 5-Minute Drop-In Quickstart
+
+### 1. Copy files into `TeamCode`
+Copy from [`dropin/`](dropin/):
+- [`TurretFfModel.java`](dropin/TurretFfModel.java) — `LINEAR` vs `RATIONAL` BIC + Gall's Law feedforward selection + gyroscopic friction coupling (no `POWER` curve)
+- [`FsaTurretCore.java`](dropin/FsaTurretCore.java) — pure-Java 8 FSA predictor + C1 `Linear-Sqrt` outer loop + 2-state ESO/DOB + `1.0 s` DOB alert + `Simple Pos PIDF` + cable-rip guard + DC-only `12/vBat` scaling
+- [`FsaTurret.java`](dropin/FsaTurret.java) — standalone FTC SDK wrapper for `CR_SERVO` (1 or 2 servos) or `DC_MOTOR` + encoder + Servo Hub voltage skip
+- [`TurretTunarOpMode.java`](dropin/TurretTunarOpMode.java) — Stage 0–5 system identification & Stage 5 in-memory sabotaged-FF `FAULT_TEST`
+- [`TurretGyroTunarOpMode.java`](dropin/TurretGyroTunarOpMode.java) — *(optional)* flywheel-spin gyroscopic friction coupling stage (zero cross-module deps)
+
+### 2. Run 2-Stage **Tunar**
+1. **Stage 1 — `TurretTunarOpMode` (~45–60 s):**
+   - Configure `ACTUATOR_TYPE` (`CR_SERVO` or `DC_MOTOR`), hardware names, encoder `TICKS_PER_TURRET_DEG`, `SAFE_SWEEP_BOUND_DEG`, `HARD_ABORT_BOUND_DEG`, and optional `HOOD_SERVO_NAME` clearance position.
+   - Select **Turret Tunar** on the Driver Station, verify zero position is centered, and press **A**.
+   - Identifies deadband/stiction, sweeps velocities to fit `LINEAR` vs `RATIONAL` via BIC + Gall's Law, identifies delay $L$ and acceleration $b_0$, validates step tracking, and runs Stage 5 **`FAULT_TEST`** (in-memory sabotaged-FF A/B comparing `Cascade+DOB` vs `Simple Pos PIDF`).
+   - Saves `/sdcard/FIRST/tunar/turret_tunar.json` and CSV logs in `/sdcard/FIRST/tunar/`.
+2. **Stage 2 — `TurretGyroTunarOpMode` *(optional, for turret-mounted flywheels)*:**
+   - Spins your flywheel across target RPM steps while sweeping the turret to fit gyroscopic bearing friction shift and updates `turret_tunar.json` in place.
+3. **Upload CSVs to the Web Lab:** Pull `/sdcard/FIRST/tunar/*.csv` and upload to [`https://boobuzz.tunapro.xyz/turret/`](https://boobuzz.tunapro.xyz/turret/) to inspect `LINEAR` vs `RATIONAL` FF fit and compare `Cascade+DOB` vs `Simple Pos PIDF` on your own turret!
+
+### 3. Drop into TeleOp / Auto
+```java
+import com.qualcomm.hardware.lynx.LynxModule;
+import com.qualcomm.robotcore.hardware.DcMotorEx;
+import com.qualcomm.robotcore.hardware.VoltageSensor;
+
+// Inside init():
+for (LynxModule hub : hardwareMap.getAll(LynxModule.class)) {
+    hub.setBulkCachingMode(LynxModule.BulkCachingMode.AUTO);
+}
+DcMotorEx motor = hardwareMap.get(DcMotorEx.class, "turretMotor");
+VoltageSensor vs = FsaTurret.selectVoltageSensor(hardwareMap);
+
+FsaTurret turret = FsaTurret.dcMotor(motor, motor, TICKS_PER_TURRET_DEG, vs)
+        .setLimits(-160.0, 160.0)
+        .loadJson(); // loads /sdcard/FIRST/tunar/turret_tunar.json
+
+// Inside loop():
+turret.setTargetDeg(desiredYawDeg, -chassisOmegaDegPerSec); // -omega_robot FF
+turret.update();
+
+// Monitor DOB saturation fault alert (1.0 s sustained):
+// if (turret.isFaultAlertActive()) gamepad1.rumble(200);
+// Emergency Total Recovery fallback:
+// turret.setSimplePidfMode(true);
+```
 
 ---
 
-## Adapting to Your Robot
-- **If you use a CR-servo turret:** Study `Turret.java` for the asymmetric rational FF curve, Smith predictor buffer, early `coastCut`, and `±1.88°` HOLD deadband (so the servo doesn't chatter inside your shot gate). Set your physical soft stops first, then re-identify your own `kS+`, `kS-`, `coastSec`, and dead time `L` — never reuse ZAĞANOS constants.
-- **If you use a geared DC or brushless motor turret:** Do **not** copy the CR-servo stiction cliff or rational-FF logic. Standard DC velocity/position control + `-ω_robot` chassis rate feedforward + software limits will be simpler and higher-precision on DC hardware.
+## Verify Locally (Zero Gradle)
 
----
+```bash
+./turret/tests/run_turret_tests.sh
+```
+Compiles `TurretFfModel.java`, `FsaTurretCore.java`, and `FsaTurretDeskTest.java` with `javac --release 8 -Xlint:all -Werror` and runs **50/50 assertions** (`0 NaN/Inf`), covering DC (`90°` `0.439 s`/`0.00°` ov, `180°` `0.674 s`/`0.00°` ov, `180°/s` spin `0.180°` vs `21.90°`), Axon CR (`50.3x` RATIONAL RMSE gain, `90°` `0.489 s`/`0.03°` ov), SWYFT deadband stability, 1-of-2 dead CR servo DOB (`0.03°` vs `4.72°` PIDF), `1.0 s` DOB fault alert (`1.09 s` fire, `2.21 s` auto-clear), and JSON round-trip.
 
-## Verified Performance & Field Forensics (`turret/data/`)
-
-| Metric | Result | Source |
-|---|---|---|
-| **170°–217° large step settle** | **`0.95–1.23 s`** with **`0.00°–0.05°` overshoot** | [`turret_step_response.csv`](data/turret_step_response.csv) |
-| **Cruise / peak slew rate** | **`155–189 °/s`** (peak `207 °/s`) | [`turret_ff_sweep.csv`](data/turret_ff_sweep.csv) |
-| **Tournament firing error `\|turret_err\|`** | **`0.97°–1.34°`** qual mean · **`0.45°`** SOTM | [`turret_qual_and_corner_shots.csv`](data/turret_qual_and_corner_shots.csv) |
-| **Cable-snag stall forensics** | **`11/11` stalls** strictly in `+` dir (`+11.5°..+22.8°`, `hood=0.10`) with `-2.9°..-4.5°` springback | [`turret_stall_events.csv`](data/turret_stall_events.csv) |
+Dec 19 real CR-servo match & step CSVs live in [`data/`](data/).
