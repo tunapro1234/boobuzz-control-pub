@@ -528,15 +528,31 @@ public class ShooterTunarOpMode extends OpMode {
     private void buildCandidatesAndValidate(double t) {
         candNames.clear(); cands.clear(); candScores.clear();
 
-        // dt- and noise-invariant FSA synthesis
+        // dt- and noise-invariant FSA synthesis (with coarse-encoder protection for e.g. 28 CPR)
         double dead = Range.clip(deadTimeSec, 0.025, 0.140);
         double dtLoop = Range.clip(dtMean, 0.004, 0.100);
-        double noiseEff = Math.max(2.0, noiseStdFilt / 1.5);
         double lamFsa = Math.max(0.095, Math.max(2.2 * dtLoop, 1.35 * dead));
-        double kpFsa = Math.min(1.0 / (plantB0 * lamFsa), 0.018 / noiseEff);
+        double kpDyn = 1.0 / (plantB0 * lamFsa);
         double headroom = Math.max(0.20, 1.0 - (fitKS + fitKV * rpmHigh));
         double kqDyn = Math.min(headroom / (25.0 * 25.0), 0.11 / Math.max(50.0, plantB0 * (dead + 0.5 * dtLoop)));
-        double kqNoiseCap = 0.018 / Math.max(36.0, Math.pow(2.0 * noiseStdFilt, 2));
+
+        double kpFsa;
+        double kqNoiseCap;
+        double qDeadzoneRpm;
+        double rpmFilterTau;
+        if (noiseStdFilt <= 8.0) {
+            double noiseEff = Math.max(2.0, noiseStdFilt / 1.5);
+            kpFsa = Math.min(kpDyn, 0.018 / noiseEff);
+            kqNoiseCap = 0.018 / Math.max(36.0, Math.pow(2.0 * noiseStdFilt, 2));
+            qDeadzoneRpm = 0.0;
+            rpmFilterTau = 0.028;
+        } else {
+            kpFsa = Math.min(kpDyn, 0.058 / Math.max(2.0, noiseStdFilt));
+            double baseNoise = 4.0;
+            kqNoiseCap = 0.018 / Math.max(36.0, Math.pow(2.0 * baseNoise, 2));
+            qDeadzoneRpm = 0.90 * noiseStdFilt;
+            rpmFilterTau = Math.min(0.036, 0.028 + 0.0004 * (noiseStdFilt - 8.0));
+        }
         double kqWs = Math.min(0.30 * kqDyn, kqNoiseCap);
         double kqCl = Math.min(kqDyn, kqNoiseCap);
         double kiFsa = Range.clip(0.0005 * (4463.0 / Math.max(200.0, plantB0)), 0.00025, 0.0012);
@@ -544,11 +560,13 @@ public class ShooterTunarOpMode extends OpMode {
         // 1. FSA_DELAY (causal DelayAligned_DuBall + early-overlap ON, 0.30x kQ)
         FsaShooterCore.Config cDa = makeBaseConfig();
         cDa.kP = kpFsa; cDa.kI = kiFsa; cDa.kQ = kqWs;
+        cDa.qDeadzoneRpm = qDeadzoneRpm; cDa.rpmFilterTauSec = rpmFilterTau;
         cDa.deadTimeSec = dead; cDa.plantAccel = plantB0; cDa.ballDetectionEnabled = true;
 
         // 2. FSA_CLASSIC (full noise-capped kQ, ball stamping OFF)
         FsaShooterCore.Config cCl = makeBaseConfig();
         cCl.kP = kpFsa; cCl.kI = kiFsa; cCl.kQ = kqCl;
+        cCl.qDeadzoneRpm = qDeadzoneRpm; cCl.rpmFilterTauSec = rpmFilterTau;
         cCl.deadTimeSec = dead; cCl.plantAccel = plantB0; cCl.ballDetectionEnabled = false;
 
         // 3. SIMC_PI (classical IMC/SIMC PI, no FSA)
@@ -557,6 +575,7 @@ public class ShooterTunarOpMode extends OpMode {
         double tiPi = Math.max(0.10, Math.min(plantTau, 4.0 * (lamPi + dead)));
         FsaShooterCore.Config cPi = makeBaseConfig();
         cPi.kP = kpPi; cPi.kI = kpPi / tiPi; cPi.kQ = 0.0;
+        cPi.qDeadzoneRpm = 0.0; cPi.rpmFilterTauSec = rpmFilterTau;
         cPi.deadTimeSec = 0.0; cPi.plantAccel = plantB0; cPi.ballDetectionEnabled = false;
 
         candNames.add("FSA_DELAY");   cands.add(cDa);
@@ -774,8 +793,8 @@ public class ShooterTunarOpMode extends OpMode {
                         setStr, pidfFinalErrRpm, pidfMaxOverRpm, pidfReachedReady ? "Y" : "N"));
             }
             telemetry.addData("Gains", String.format(Locale.US,
-                    "kS=%.4f kV=%.7f kP=%.6f kI=%.6f kQ=%.6f",
-                    finalCfg.kS, finalCfg.kV, finalCfg.kP, finalCfg.kI, finalCfg.kQ));
+                    "kS=%.4f kV=%.7f kP=%.6f kI=%.6f kQ=%.6f qDz=%.1f",
+                    finalCfg.kS, finalCfg.kV, finalCfg.kP, finalCfg.kI, finalCfg.kQ, finalCfg.qDeadzoneRpm));
             telemetry.addData("Action", "Press X to retest faults, or A for full rerun");
             telemetry.update();
             return;
@@ -851,7 +870,8 @@ public class ShooterTunarOpMode extends OpMode {
         c.coastTauSec = coastTau;
         c.noiseStdRpm = noiseStdRaw;
         c.iZoneRpm = Math.max(30.0, Math.max(0.04 * rpmHigh, 3.5 * noiseStdRaw));
-        c.readyToleranceRpm = Math.max(20.0, Math.max(0.02 * rpmHigh, 2.5 * noiseStdFilt));
+        double rawReadyTol = Math.max(20.0, Math.max(0.02 * rpmHigh, 2.5 * noiseStdFilt));
+        c.readyToleranceRpm = Math.min(rawReadyTol, Math.max(55.0, 0.04 * rpmHigh));
         c.maxRpm = MAX_RPM;
         c.nominalVoltage = NOMINAL_VOLTAGE;
         c.minCompVoltage = MIN_VOLTAGE;

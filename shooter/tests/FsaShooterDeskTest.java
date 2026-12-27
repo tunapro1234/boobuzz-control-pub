@@ -268,20 +268,32 @@ public final class FsaShooterDeskTest {
         return new double[]{std(rawTail), std(filtTail)};
     }
 
-    private static FsaShooterCore.Config synthesizeTunarConfig(RobotSpec r, boolean ballDetEnabled) {
-        double tauF = 0.028;
-        double[] ns = estimateNoiseStd(r, tauF);
-        double noiseRaw = ns[0];
-        double noiseFilt = ns[1];
-
+    private static FsaShooterCore.Config synthesizeTunarConfigFromNoise(
+            RobotSpec r, double noiseRaw, double noiseFilt, boolean ballDetEnabled, boolean legacyCrushed) {
         double dead = clip(r.lPlant + 0.5 * r.dtMean, 0.025, 0.140);
         double dtLoop = clip(r.dtMean, 0.004, 0.100);
-        double noiseEff = Math.max(2.0, noiseFilt / 1.5);
         double lamFsa = Math.max(0.095, Math.max(2.2 * dtLoop, 1.35 * dead));
-        double kpFsa = Math.min(1.0 / (r.b0 * lamFsa), 0.018 / noiseEff);
+        double kpDyn = 1.0 / (r.b0 * lamFsa);
         double headroom = Math.max(0.20, 1.0 - (r.kS + r.kV * r.targetRpm));
         double kqDyn = Math.min(headroom / (25.0 * 25.0), 0.11 / Math.max(50.0, r.b0 * (dead + 0.5 * dtLoop)));
-        double kqNoiseCap = 0.018 / Math.max(36.0, Math.pow(2.0 * noiseFilt, 2));
+
+        double kpFsa;
+        double kqNoiseCap;
+        double qDeadzoneRpm;
+        double tauF;
+        if (legacyCrushed || noiseFilt <= 8.0) {
+            double noiseEff = Math.max(2.0, noiseFilt / 1.5);
+            kpFsa = Math.min(kpDyn, 0.018 / noiseEff);
+            kqNoiseCap = 0.018 / Math.max(36.0, Math.pow(2.0 * noiseFilt, 2));
+            qDeadzoneRpm = 0.0;
+            tauF = 0.028;
+        } else {
+            kpFsa = Math.min(kpDyn, 0.058 / Math.max(2.0, noiseFilt));
+            double baseNoise = 4.0;
+            kqNoiseCap = 0.018 / Math.max(36.0, Math.pow(2.0 * baseNoise, 2));
+            qDeadzoneRpm = 0.90 * noiseFilt;
+            tauF = Math.min(0.036, 0.028 + 0.0004 * (noiseFilt - 8.0));
+        }
         double kqWs = Math.min(0.30 * kqDyn, kqNoiseCap);
         double kiFsa = clip(0.0005 * (4463.0 / Math.max(200.0, r.b0)), 0.00025, 0.0012);
 
@@ -291,13 +303,15 @@ public final class FsaShooterDeskTest {
         c.kP = kpFsa;
         c.kI = kiFsa;
         c.kQ = kqWs;
+        c.qDeadzoneRpm = qDeadzoneRpm;
         c.deadTimeSec = dead;
         c.plantAccel = r.b0;
         c.coastTauSec = r.tau;
         c.rpmFilterTauSec = tauF;
         c.noiseStdRpm = noiseRaw;
         c.iZoneRpm = 30.0;
-        c.readyToleranceRpm = Math.max(20.0, Math.max(0.02 * r.targetRpm, 2.5 * noiseFilt));
+        double rawReadyTol = Math.max(20.0, Math.max(0.02 * r.targetRpm, 2.5 * noiseFilt));
+        c.readyToleranceRpm = legacyCrushed ? rawReadyTol : Math.min(rawReadyTol, Math.max(55.0, 0.04 * r.targetRpm));
         c.maxRpm = Math.max(2500.0, r.targetRpm * 2.0);
         c.ticksPerRev = r.ticksPerRev;
         c.wheelPerEncoder = 1.0;
@@ -307,6 +321,11 @@ public final class FsaShooterDeskTest {
         c.faultAutoRepairEnabled = true;
         c.faultConfirmSec = 1.0;
         return c;
+    }
+
+    private static FsaShooterCore.Config synthesizeTunarConfig(RobotSpec r, boolean ballDetEnabled) {
+        double[] ns = estimateNoiseStd(r, 0.028);
+        return synthesizeTunarConfigFromNoise(r, ns[0], ns[1], ballDetEnabled, false);
     }
 
     // ==================== 1 ms Continuous Plant Running ACTUAL FsaShooterCore ====================
@@ -1155,9 +1174,375 @@ public final class FsaShooterDeskTest {
         return notes.toString();
     }
 
+    // ==================== R7: Coarse 28 CPR Quantized Encoder Suite ====================
+    private static final class Quant28Metrics {
+        double recAllMedMs;
+        double recB4MedMs;
+        double b4PreSagMeanRpm;
+        double overshootMeanRpm;
+        double calmPowStd;
+        int falseFaultFrames;
+    }
+
+    private static double[] measureQuantized28Noise(RobotSpec r, double velWinSec) {
+        Random rng = new Random(28001L);
+        double dur = 8.0;
+        int nSub = (int) Math.round(dur / DT_SUB) + 1;
+        int winSub = Math.max(1, (int) Math.round(velWinSec / DT_SUB));
+        int[] intPos = new int[nSub];
+        double pos = 0.0;
+        double phi0 = rng.nextDouble() * 2.0 * Math.PI;
+        double fRev = Math.max(10.0, r.targetRpm / 60.0);
+        for (int s = 0; s < nSub; s++) {
+            double t = s * DT_SUB;
+            // Realistic slight belt/shaft speed ripple (~6 RPM) integrated into integer 28 CPR ticks
+            double wInst = r.targetRpm + 6.0 * Math.sin(2.0 * Math.PI * fRev * t + phi0);
+            pos += (wInst / 60.0) * r.ticksPerRev * DT_SUB;
+            intPos[s] = (int) Math.floor(pos);
+        }
+        double[] ts = sampleLoopSchedule(rng, dur, r);
+        double tauF = 0.028;
+        double f = r.targetRpm;
+        List<Double> rawTail = new ArrayList<>(), filtTail = new ArrayList<>();
+        for (int i = 0; i < ts.length; i++) {
+            int sub = Math.min(nSub - 1, (int) Math.round(ts[i] / DT_SUB));
+            int prevSub = Math.max(0, sub - winSub);
+            double span = Math.max(DT_SUB, (sub - prevSub) * DT_SUB);
+            double velTicks = (intPos[sub] - intPos[prevSub]) / span;
+            double rawRpm = velTicks * 60.0 / r.ticksPerRev;
+            double dt = i > 0 ? (ts[i] - ts[i - 1]) : r.dtMean;
+            if (dt > 0.0 && dt < 0.10) {
+                f += (dt / (tauF + dt)) * (rawRpm - f);
+            } else {
+                f = rawRpm;
+            }
+            if (ts[i] >= 1.0) {
+                rawTail.add(rawRpm);
+                filtTail.add(f);
+            }
+        }
+        return new double[]{std(rawTail), std(filtTail)};
+    }
+
+    private static EpisodeResult runQuantized28Episode(
+            RobotSpec r, FsaShooterCore.Config cfg, double velWinSec, double[] tsLoop,
+            double[] vTrueSub, double[] dBallSub, boolean[] feedingLoop, long seed) {
+        int nSub = vTrueSub.length;
+        int delaySteps = (int) Math.round(r.lPlant / DT_SUB);
+        int winSub = Math.max(1, (int) Math.round(velWinSec / DT_SUB));
+        double v0 = vTrueSub[0];
+        double uEq0 = r.kS + r.kV * r.targetRpm;
+        double pInit = clip(uEq0 * NOM_V / v0, 0.0, 1.0);
+
+        double[] pBuf = new double[nSub + delaySteps + 10];
+        Arrays.fill(pBuf, pInit);
+
+        // Pre-history ring for integer ticks before t=0: zeroIdx corresponds to t = 0.000 s
+        int zeroIdx = winSub + 5;
+        int[] intPosAll = new int[nSub + zeroIdx + 2];
+        double ticksPerSubInit = (r.targetRpm / 60.0) * r.ticksPerRev * DT_SUB;
+        for (int k = 0; k <= zeroIdx; k++) {
+            intPosAll[k] = (int) Math.floor((k - zeroIdx) * ticksPerSubInit);
+        }
+        double posTicks = 0.0;
+
+        FsaShooterCore core = new FsaShooterCore(cfg.copy());
+        core.setTargetRpm(r.targetRpm);
+
+        // Pre-fill controller history naturally at nominal speed
+        double w = r.targetRpm;
+        double pCmd = pInit;
+        int preSteps = Math.max(10, (int) Math.ceil(0.30 / r.dtMean));
+        double prePos = -preSteps * (w / 60.0) * r.ticksPerRev * r.dtMean;
+        for (int k = 0; k < preSteps; k++) {
+            prePos += (w / 60.0) * r.ticksPerRev * r.dtMean;
+            pCmd = core.update((int) Math.floor(prePos), (w / 60.0) * r.ticksPerRev, v0, false, r.dtMean);
+            checkFinite(pCmd, core.rpm(), core.predictedRpm(), core.ballProbability(), core.faultProbability());
+        }
+
+        Random rng = new Random(seed);
+        double phi0 = rng.nextDouble() * 2.0 * Math.PI;
+        double fRev = Math.max(10.0, r.targetRpm / 60.0);
+        double polledV = v0;
+        double lastVoltPollSec = -1.0;
+
+        int mLoops = tsLoop.length;
+        double[] wAtSub = new double[nSub];
+        wAtSub[0] = w;
+        double[] powLoop = new double[mLoops];
+        double[] pBallLoop = new double[mLoops];
+        boolean[] faultLoop = new boolean[mLoops];
+        boolean[] repairLoop = new boolean[mLoops];
+
+        int curSub = 0;
+        for (int i = 0; i < mLoops; i++) {
+            double tI = tsLoop[i];
+            int targetSub = Math.min(nSub - 1, (int) Math.round(tI / DT_SUB));
+            while (curSub < targetSub) {
+                pBuf[curSub + delaySteps] = pCmd;
+                double pDel = pBuf[curSub];
+                double vMotor = vTrueSub[curSub];
+                double dw;
+                if (pDel <= 1e-4) {
+                    dw = -w / r.tau - dBallSub[curSub];
+                } else {
+                    double u12 = pDel * vMotor / NOM_V;
+                    dw = r.b0 * (u12 - (r.kS + r.kV * w)) - dBallSub[curSub];
+                }
+                w = Math.max(0.0, w + dw * DT_SUB);
+                double wEnc = Math.max(0.0, w + 6.0 * Math.sin(2.0 * Math.PI * fRev * (curSub * DT_SUB) + phi0));
+                posTicks += (wEnc / 60.0) * r.ticksPerRev * DT_SUB;
+                curSub++;
+                intPosAll[zeroIdx + curSub] = (int) Math.floor(posTicks);
+                wAtSub[curSub] = w;
+            }
+            int idxNow = zeroIdx + curSub;
+            int dTicks = intPosAll[idxNow] - intPosAll[idxNow - winSub];
+            double hubVelTicks = dTicks / (winSub * DT_SUB);
+
+            double dt = i > 0 ? (tsLoop[i] - tsLoop[i - 1]) : r.dtMean;
+            if (lastVoltPollSec < 0.0 || tI - lastVoltPollSec >= 0.050) {
+                polledV = vTrueSub[curSub] + rng.nextGaussian() * 0.06;
+                lastVoltPollSec = tI;
+            }
+            pCmd = core.update(intPosAll[idxNow], hubVelTicks, polledV, feedingLoop[i], dt);
+            checkFinite(pCmd, core.rpm(), core.rawRpm(), core.predictedRpm(),
+                    core.ballProbability(), core.faultProbability(), core.estimatedBiasU(), core.estimatedAccel());
+
+            powLoop[i] = core.power();
+            pBallLoop[i] = core.ballProbability();
+            faultLoop[i] = core.isFaultConfirmed();
+            repairLoop[i] = core.isFaultRepairActive();
+        }
+        return new EpisodeResult(wAtSub, powLoop, pBallLoop, faultLoop, repairLoop);
+    }
+
+    private static Quant28Metrics evaluateQuantized28(
+            RobotSpec r, FsaShooterCore.Config cfg, double velWinSec, long seedBase) {
+        Random rng = new Random(seedBase);
+        double burstDur = 2.6;
+        int nSubBurst = (int) Math.round(burstDur / DT_SUB) + 1;
+        double tolRpm = 25.0;
+
+        List<Double> allRec = new ArrayList<>();
+        List<Double> b4Rec = new ArrayList<>();
+        List<Double> b4PreSags = new ArrayList<>();
+        List<Double> maxOvs = new ArrayList<>();
+        int falseFaults = 0;
+
+        for (int b = 0; b < N_BURSTS; b++) {
+            double[] tsL = sampleLoopSchedule(rng, burstDur, r);
+            double tFirst = 0.55 + (-0.03 + 0.06 * rng.nextDouble());
+            List<Pulse> pulses = samplePulses(rng, r, tFirst, 4);
+            double[] vSub = generateBatteryTrue(rng, nSubBurst, burstDur, true, pulses);
+            double[] dbSub = buildDisturbanceArray(nSubBurst, pulses);
+            boolean[] fdL = new boolean[tsL.length];
+            double tLast = pulses.get(pulses.size() - 1).tOn;
+            for (int i = 0; i < tsL.length; i++) {
+                fdL[i] = (tsL[i] >= tFirst - 0.15) && (tsL[i] <= tLast + 0.30);
+            }
+
+            EpisodeResult ep = runQuantized28Episode(r, cfg, velWinSec, tsL, vSub, dbSub, fdL, seedBase + 100L + b);
+            for (boolean f : ep.faultConfirmedLoop) if (f) falseFaults++;
+
+            int iB4Pre = Math.min(nSubBurst - 1, Math.max(0, (int) Math.round(tLast / DT_SUB)));
+            b4PreSags.add(Math.max(0.0, r.targetRpm - ep.wTrueSub[iB4Pre]));
+
+            for (int bi = 0; bi < pulses.size(); bi++) {
+                Pulse p = pulses.get(bi);
+                boolean isLast = (bi == pulses.size() - 1);
+                double tEnd = isLast ? Math.min(tsL[tsL.length - 1], p.tOn + 0.900) : pulses.get(bi + 1).tOn;
+                double winMs = (tEnd - p.tOn) * 1000.0;
+
+                int iDip0 = Math.min(nSubBurst - 1, (int) Math.round((p.tOn + 0.025) / DT_SUB));
+                int iDip1 = Math.min(nSubBurst, (int) Math.round(Math.min(tEnd, p.tOn + Math.max(0.145, p.dur + r.lPlant + 0.04)) / DT_SUB));
+                int iEnd = Math.min(nSubBurst, (int) Math.round(tEnd / DT_SUB));
+                double recT = winMs;
+                if (iDip1 > iDip0) {
+                    int iMin = iDip0;
+                    for (int k = iDip0 + 1; k < iDip1; k++) {
+                        if (ep.wTrueSub[k] < ep.wTrueSub[iMin]) iMin = k;
+                    }
+                    for (int ik = iMin; ik < iEnd; ik++) {
+                        if (Math.abs(ep.wTrueSub[ik] - r.targetRpm) <= tolRpm) {
+                            int iTailEnd = isLast ? Math.min(iEnd, ik + 55) : iEnd;
+                            boolean ok = true;
+                            for (int kt = ik; kt < iTailEnd; kt++) {
+                                if (Math.abs(ep.wTrueSub[kt] - r.targetRpm) > tolRpm + 8.0) { ok = false; break; }
+                            }
+                            if (ok) {
+                                recT = ik - p.tOn * 1000.0;
+                                break;
+                            }
+                        }
+                    }
+                }
+                allRec.add(recT);
+                if (isLast) b4Rec.add(recT);
+            }
+
+            int i0 = (int) Math.round(pulses.get(0).tOn / DT_SUB);
+            int i1Ov = Math.min(nSubBurst, (int) Math.round((tLast + 0.50) / DT_SUB));
+            double maxW = r.targetRpm;
+            for (int k = i0; k < i1Ov; k++) if (ep.wTrueSub[k] > maxW) maxW = ep.wTrueSub[k];
+            maxOvs.add(Math.max(0.0, maxW - r.targetRpm));
+        }
+
+        // 30 s calm hold
+        int nSubCalm = (int) Math.round(CALM_SEC / DT_SUB) + 1;
+        double[] tsC = sampleLoopSchedule(rng, CALM_SEC, r);
+        double[] vC = generateBatteryTrue(rng, nSubCalm, CALM_SEC, false, null);
+        double[] dbC = new double[nSubCalm];
+        boolean[] fdC = new boolean[tsC.length];
+        Arrays.fill(fdC, true);
+        EpisodeResult calmEp = runQuantized28Episode(r, cfg, velWinSec, tsC, vC, dbC, fdC, seedBase + 999L);
+
+        List<Double> calmPows = new ArrayList<>();
+        for (int i = 0; i < tsC.length; i++) {
+            if (tsC[i] >= 2.0) {
+                calmPows.add(calmEp.powLoop[i]);
+                if (calmEp.faultConfirmedLoop[i]) falseFaults++;
+            }
+        }
+
+        Quant28Metrics m = new Quant28Metrics();
+        m.recAllMedMs = median(allRec);
+        m.recB4MedMs = median(b4Rec);
+        m.b4PreSagMeanRpm = mean(b4PreSags);
+        m.overshootMeanRpm = mean(maxOvs);
+        m.calmPowStd = std(calmPows);
+        m.falseFaultFrames = falseFaults;
+        return m;
+    }
+
+    private static boolean runQuantized28ColdSpinup(RobotSpec r, FsaShooterCore.Config cfg, double velWinSec, long seed) {
+        double target = Math.min(1800.0, r.targetRpm + 300.0);
+        FsaShooterCore core = new FsaShooterCore(cfg.copy());
+        core.setTargetRpm(target);
+
+        int delaySteps = (int) Math.round(r.lPlant / DT_SUB);
+        int winSub = Math.max(1, (int) Math.round(velWinSec / DT_SUB));
+        double[] pRing = new double[delaySteps + 1];
+        int pIdx = 0;
+        int durSub = 4200;
+        int[] intPos = new int[durSub + winSub + 5];
+        double w = 0.0, posTicks = 0.0, pCmd = 0.0;
+        Random rng = new Random(seed);
+        double phi0 = rng.nextDouble() * 2.0 * Math.PI;
+        double fRev = Math.max(10.0, target / 60.0);
+
+        boolean everFault = false, everRepair = false, everReady = false;
+        int sub = 0;
+        double dt = r.dtMean;
+        int stepSub = Math.max(1, (int) Math.round(dt / DT_SUB));
+        while (sub + stepSub < durSub) {
+            for (int s = 0; s < stepSub; s++) {
+                double pDel = pRing[pIdx];
+                pRing[pIdx] = pCmd;
+                pIdx = (pIdx + 1) % pRing.length;
+                double u12 = pDel * 11.4 / NOM_V;
+                double dw = pDel <= 1e-4 ? (-w / r.tau) : r.b0 * (u12 - (r.kS + r.kV * w));
+                w = Math.max(0.0, w + dw * DT_SUB);
+                double wEnc = Math.max(0.0, w + 6.0 * Math.sin(2.0 * Math.PI * fRev * (sub * DT_SUB) + phi0));
+                posTicks += (wEnc / 60.0) * r.ticksPerRev * DT_SUB;
+                intPos[winSub + sub] = (int) Math.floor(posTicks);
+                sub++;
+            }
+            int idxNow = winSub + sub - 1;
+            double hubVelTicks = (intPos[idxNow] - intPos[idxNow - winSub]) / (winSub * DT_SUB);
+            pCmd = core.update(intPos[idxNow], hubVelTicks, 11.4, false, stepSub * DT_SUB);
+            checkFinite(pCmd, core.rpm(), core.rawRpm(), core.predictedRpm(), core.faultProbability());
+            if (core.isFaultConfirmed()) everFault = true;
+            if (core.isFaultRepairActive()) everRepair = true;
+            if (core.isReady()) everReady = true;
+        }
+        return !everFault && !everRepair && everReady;
+    }
+
+    private static void runCoarse28CprChecks() {
+        // 1. Unit check: soft quadratic deadzone zeroes chatter inside band and punches outside band
+        {
+            FsaShooterCore.Config cDz = new FsaShooterCore.Config();
+            cDz.kS = 0.20; cDz.kV = 0.00025; cDz.kP = 0.0; cDz.kI = 0.0; cDz.kQ = 0.00020;
+            cDz.qDeadzoneRpm = 15.0; cDz.deadTimeSec = 0.0; cDz.rpmFilterTauSec = 0.0;
+            cDz.ticksPerRev = 28.0; cDz.ballDetectionEnabled = false;
+            FsaShooterCore core = new FsaShooterCore(cDz);
+            core.setTargetRpm(1400.0);
+            double ffExact = cDz.kS + cDz.kV * 1400.0; // 0.55
+            double pInside = core.update(0, (1390.0 / 60.0) * 28.0, 12.0, false, 0.024); // err=+10 <= 15
+            double pOutside = core.update(10, (1360.0 / 60.0) * 28.0, 12.0, false, 0.024); // err=+40 -> qErr=+25
+            double expOutside = ffExact + cDz.kQ * 25.0 * 25.0; // 0.55 + 0.125 = 0.675
+            checkFinite(pInside, pOutside);
+            check("R7_Coarse28CPR", "qDeadzoneRpm_soft_deadzone_exact_inside_and_outside_band",
+                    Math.abs(pInside - ffExact) < 1e-9 && Math.abs(pOutside - expOutside) < 1e-9,
+                    String.format(Locale.US, "inside=%.5f (ff=%.5f), outside=%.5f (exp=%.5f)",
+                            pInside, ffExact, pOutside, expOutside));
+        }
+
+        // 2. 28 CPR quantized flywheels across 43 RPM/tick (50 ms window) and 77 RPM/tick (28 ms window),
+        //    covering both nominal-inertia (b0=4463) and heavy low-b0 (b0=2200) flywheels.
+        //    Note: a boxcar firmware velocity window of width T_win adds 0.5*T_win transport delay, which
+        //    ShooterTunar's Stage-2 pulse-ID measures directly as part of total deadTimeSec.
+        RobotSpec[] specs = new RobotSpec[]{
+                new RobotSpec("R7a_28CPR_43RpmTick_Nom", 4463.0, 0.79, 0.2628, 2.81e-4,
+                        1403.0, 105.0, 0.078, 0.024, 0.003, 0.016, 0.036, 0.038, 1.0, 28.0),
+                new RobotSpec("R7b_28CPR_77RpmTick_Nom", 4463.0, 0.79, 0.2628, 2.81e-4,
+                        1416.0, 105.0, 0.078, 0.024, 0.003, 0.016, 0.036, 0.038, 1.0, 28.0),
+                new RobotSpec("R7c_28CPR_77RpmTick_Heavy", 2200.0, 1.60, 0.18, 2.1e-4,
+                        2030.0, 55.0, 0.070, 0.024, 0.003, 0.016, 0.036, 0.038, 1.0, 28.0)
+        };
+        double[] velWins = new double[]{0.050, 0.028, 0.028};
+
+        for (int idx = 0; idx < specs.length; idx++) {
+            RobotSpec r = specs[idx];
+            double velWin = velWins[idx];
+            double rpmPerTick = (60.0 / r.ticksPerRev) / velWin;
+            double[] ns = measureQuantized28Noise(r, velWin);
+            double noiseRaw = ns[0], noiseFilt = ns[1];
+
+            // Include +0.5*velWin firmware window lag in synthesized deadTimeSec (as Stage-2 pulse-ID measures)
+            RobotSpec rId = new RobotSpec(r.name, r.b0, r.tau, r.kS, r.kV, r.targetRpm, r.targetDropRpm,
+                    r.ballDurSec, r.dtMean, r.dtStd, r.dtMin, r.dtMax, r.lPlant + 0.5 * velWin, r.noiseMult, r.ticksPerRev);
+            FsaShooterCore.Config oldCfg = synthesizeTunarConfigFromNoise(rId, noiseRaw, noiseFilt, true, true);
+            FsaShooterCore.Config newCfg = synthesizeTunarConfigFromNoise(rId, noiseRaw, noiseFilt, true, false);
+            FsaShooterCore.Config calCfg = synthesizeTunarConfigFromNoise(rId, noiseRaw, noiseFilt, false, false);
+            r.ballAreaNom = calibrateBallArea(r, calCfg);
+
+            long seed = 282800L + idx * 1000L;
+            Quant28Metrics mOld = evaluateQuantized28(r, oldCfg, velWin, seed);
+            Quant28Metrics mNew = evaluateQuantized28(r, newCfg, velWin, seed);
+            boolean spinupOk = runQuantized28ColdSpinup(r, newCfg, velWin, seed + 77L);
+
+            System.out.printf(Locale.US,
+                    "| %s (%.1f RPM/tk, nF=%.1f) | OLD: %.1fms (B4=%.1fms, sag=%.1f, pStd=%.4f, kP=%.5f, kQ=%.6f) | NEW: %.1fms (B4=%.1fms, sag=%.1f, pStd=%.4f, kP=%.5f, kQ=%.6f, qDz=%.1f, tau=%.3f) | n/a | +%.1f RPM | %.4f | n/a | n/a | %d |%n",
+                    r.name, rpmPerTick, noiseFilt,
+                    mOld.recAllMedMs, mOld.recB4MedMs, mOld.b4PreSagMeanRpm, mOld.calmPowStd, oldCfg.kP, oldCfg.kQ,
+                    mNew.recAllMedMs, mNew.recB4MedMs, mNew.b4PreSagMeanRpm, mNew.calmPowStd, newCfg.kP, newCfg.kQ, newCfg.qDeadzoneRpm, newCfg.rpmFilterTauSec,
+                    mNew.overshootMeanRpm, mNew.calmPowStd, mNew.falseFaultFrames);
+
+            boolean severeBeat = (idx == 0)
+                    || (mNew.recB4MedMs < mOld.recB4MedMs - 40.0 && mNew.b4PreSagMeanRpm < mOld.b4PreSagMeanRpm * 0.65);
+            check(r.name, "coarse_28CPR_4ball_recovery_fast_and_no_cumulative_sag",
+                    mNew.recAllMedMs < 215.0 && mNew.recB4MedMs < 220.0 && mNew.b4PreSagMeanRpm < 25.0
+                            && mNew.recB4MedMs <= mOld.recB4MedMs && severeBeat,
+                    String.format(Locale.US, "NEW rec=%.1fms B4=%.1fms preB4Sag=%.1fRPM vs OLD rec=%.1fms B4=%.1fms preB4Sag=%.1fRPM",
+                            mNew.recAllMedMs, mNew.recB4MedMs, mNew.b4PreSagMeanRpm,
+                            mOld.recAllMedMs, mOld.recB4MedMs, mOld.b4PreSagMeanRpm));
+            double chatterLimit = r.b0 < 3000.0 ? 0.080 : 0.060;
+            check(r.name, "coarse_28CPR_calm_chatter_bounded_no_limit_cycle",
+                    mNew.calmPowStd < chatterLimit,
+                    String.format(Locale.US, "calmPowStd=%.4f < %.3f (kP=%.5f, kQ=%.6f, qDz=%.1f, tau=%.3f)",
+                            mNew.calmPowStd, chatterLimit, newCfg.kP, newCfg.kQ, newCfg.qDeadzoneRpm, newCfg.rpmFilterTauSec));
+            check(r.name, "coarse_28CPR_zero_false_faults_in_burst_calm_and_cold_spinup",
+                    mNew.falseFaultFrames == 0 && spinupOk,
+                    String.format(Locale.US, "burstCalmFalseFaults=%d, coldSpinupReadyAndZeroFault=%s, readyTol=%.1f",
+                            mNew.falseFaultFrames, spinupOk, newCfg.readyToleranceRpm));
+        }
+    }
+
     // ==================== JSON Persistence & 2-Stage Tunar Round-Trip ====================
     private static void runJsonPersistenceChecks() {
-        // 1. Full 20-field + schemaVersion toJson <-> fromJson round-trip (with unknown key & invalid number guard)
+        // 1. Full 21-field + schemaVersion toJson <-> fromJson round-trip (with unknown key & invalid number guard)
         FsaShooterCore.Config orig = new FsaShooterCore.Config();
         orig.schemaVersion = 1;
         orig.kS = 0.2415;
@@ -1165,6 +1550,7 @@ public final class FsaShooterDeskTest {
         orig.kP = 0.00236;
         orig.kI = 0.00051;
         orig.kQ = 0.000185;
+        orig.qDeadzoneRpm = 12.5;
         orig.iZoneRpm = 42.5;
         orig.deadTimeSec = 0.0535;
         orig.plantAccel = 4462.5;
@@ -1200,21 +1586,31 @@ public final class FsaShooterDeskTest {
         check("JSON_Persistence", "unknown_keys_ignored_and_non_finite_optional_falls_back", guardOk,
                 String.format(Locale.US, "noiseStd=%.2f (def=%.2f), kS=%.4f", guarded.noiseStdRpm, defs.noiseStdRpm, guarded.kS));
 
+        // Backward-compatible legacy JSON without qDeadzoneRpm falls back cleanly to 0.0
+        String legacyNoQDz = json.replace("  \"qDeadzoneRpm\": " + orig.qDeadzoneRpm + ",\n", "");
+        FsaShooterCore.Config legacyParsed = FsaShooterCore.fromJson(legacyNoQDz);
+        check("JSON_Persistence", "legacy_json_without_qDeadzoneRpm_defaults_to_zero",
+                legacyParsed.isLoadedFromJson() && close(legacyParsed.qDeadzoneRpm, 0.0)
+                        && close(legacyParsed.kQ, orig.kQ),
+                String.format(Locale.US, "status=%s, qDeadzoneRpm=%.2f", legacyParsed.loadStatus(), legacyParsed.qDeadzoneRpm));
+
         // Strict JSON validation: reject empty {}, missing/NaN core keys, wrong schemaVersion, invalid bounds
         FsaShooterCore.Config emptyObj = FsaShooterCore.fromJson("{}");
         FsaShooterCore.Config badCoreKs = FsaShooterCore.fromJson(json.replace("\"kS\": " + orig.kS, "\"kS\": NaN"));
         FsaShooterCore.Config badCoreKv = FsaShooterCore.fromJson(json.replace("\"kV\": " + orig.kV, "\"kV\": 0.0"));
         FsaShooterCore.Config badSchema = FsaShooterCore.fromJson(json.replace("\"schemaVersion\": 1", "\"schemaVersion\": 99"));
         FsaShooterCore.Config badBound = FsaShooterCore.fromJson(json.replace("\"coastTauSec\": " + orig.coastTauSec, "\"coastTauSec\": 0.0"));
+        FsaShooterCore.Config badQDz = FsaShooterCore.fromJson(json.replace("\"qDeadzoneRpm\": " + orig.qDeadzoneRpm, "\"qDeadzoneRpm\": -5.0"));
         boolean strictRejectOk = !emptyObj.isLoadedFromJson() && emptyObj.loadStatus().startsWith("parse error")
                 && !badCoreKs.isLoadedFromJson() && close(badCoreKs.kS, defs.kS)
                 && !badCoreKv.isLoadedFromJson()
                 && !badSchema.isLoadedFromJson()
-                && !badBound.isLoadedFromJson();
+                && !badBound.isLoadedFromJson()
+                && !badQDz.isLoadedFromJson();
         check("JSON_Persistence", "strict_fromJson_rejects_empty_and_corrupt_core_keys", strictRejectOk,
-                String.format(Locale.US, "empty=%s badKs=%s badKv=%s badSchema=%s badBound=%s",
+                String.format(Locale.US, "empty=%s badKs=%s badKv=%s badSchema=%s badBound=%s badQDz=%s",
                         emptyObj.loadStatus(), badCoreKs.loadStatus(), badCoreKv.loadStatus(),
-                        badSchema.loadStatus(), badBound.loadStatus()));
+                        badSchema.loadStatus(), badBound.loadStatus(), badQDz.loadStatus()));
 
         File tmpDir = null;
         try {
@@ -1262,6 +1658,7 @@ public final class FsaShooterDeskTest {
                     && close(loaded2.kP, orig.kP)
                     && close(loaded2.kI, orig.kI)
                     && close(loaded2.kQ, orig.kQ)
+                    && close(loaded2.qDeadzoneRpm, orig.qDeadzoneRpm)
                     && close(loaded2.iZoneRpm, orig.iZoneRpm)
                     && close(loaded2.deadTimeSec, orig.deadTimeSec)
                     && close(loaded2.plantAccel, orig.plantAccel)
@@ -1300,6 +1697,7 @@ public final class FsaShooterDeskTest {
                 && close(a.kP, b.kP)
                 && close(a.kI, b.kI)
                 && close(a.kQ, b.kQ)
+                && close(a.qDeadzoneRpm, b.qDeadzoneRpm)
                 && close(a.iZoneRpm, b.iZoneRpm)
                 && close(a.deadTimeSec, b.deadTimeSec)
                 && close(a.plantAccel, b.plantAccel)
@@ -1454,6 +1852,8 @@ public final class FsaShooterDeskTest {
 
         String r6Notes = runR6EdgeCases();
         System.out.printf(Locale.US, "| R6_HighRpm_EdgeCases | n/a | %s | n/a | n/a | n/a | n/a | n/a | 0 |%n", r6Notes);
+
+        runCoarse28CprChecks();
 
         runJsonPersistenceChecks();
 

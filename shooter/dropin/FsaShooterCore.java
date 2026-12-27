@@ -50,6 +50,7 @@ public final class FsaShooterCore {
         public double kP = 0.0018;
         public double kI = 0.0005;
         public double kQ = 0.00014;
+        public double qDeadzoneRpm = 0.0;
         public double kD = 0.0;
         public double bangBandRpm = 0.0;
         public double iZoneRpm = 30.0;
@@ -108,6 +109,7 @@ public final class FsaShooterCore {
             c.kP = kP;
             c.kI = kI;
             c.kQ = kQ;
+            c.qDeadzoneRpm = qDeadzoneRpm;
             c.kD = kD;
             c.bangBandRpm = bangBandRpm;
             c.iZoneRpm = iZoneRpm;
@@ -141,7 +143,7 @@ public final class FsaShooterCore {
             return c;
         }
 
-        /** Zero-dependency JSON serializer for all 20 Tunar parameters plus schemaVersion. */
+        /** Zero-dependency JSON serializer for all 21 Tunar parameters plus schemaVersion. */
         public String toJson() {
             StringBuilder sb = new StringBuilder(768);
             sb.append("{\n");
@@ -151,6 +153,7 @@ public final class FsaShooterCore {
             sb.append("  \"kP\": ").append(fmtJsonDouble(kP)).append(",\n");
             sb.append("  \"kI\": ").append(fmtJsonDouble(kI)).append(",\n");
             sb.append("  \"kQ\": ").append(fmtJsonDouble(kQ)).append(",\n");
+            sb.append("  \"qDeadzoneRpm\": ").append(fmtJsonDouble(qDeadzoneRpm)).append(",\n");
             sb.append("  \"iZoneRpm\": ").append(fmtJsonDouble(iZoneRpm)).append(",\n");
             sb.append("  \"deadTimeSec\": ").append(fmtJsonDouble(deadTimeSec)).append(",\n");
             sb.append("  \"plantAccel\": ").append(fmtJsonDouble(plantAccel)).append(",\n");
@@ -211,6 +214,7 @@ public final class FsaShooterCore {
             c.kP = kP;
             c.kI = readJsonDouble(trimmed, "kI", c.kI);
             c.kQ = readJsonDouble(trimmed, "kQ", c.kQ);
+            c.qDeadzoneRpm = readJsonDouble(trimmed, "qDeadzoneRpm", c.qDeadzoneRpm);
             c.iZoneRpm = readJsonDouble(trimmed, "iZoneRpm", c.iZoneRpm);
             c.deadTimeSec = readJsonDouble(trimmed, "deadTimeSec", c.deadTimeSec);
             c.plantAccel = plantAccel;
@@ -227,7 +231,7 @@ public final class FsaShooterCore {
             c.faultAutoRepairEnabled = readJsonBoolean(trimmed, "faultAutoRepairEnabled", c.faultAutoRepairEnabled);
             c.faultConfirmSec = readJsonDouble(trimmed, "faultConfirmSec", c.faultConfirmSec);
 
-            if (c.deadTimeSec < 0.0 || c.coastTauSec <= 0.0 || c.faultConfirmSec <= 0.0) {
+            if (c.deadTimeSec < 0.0 || c.coastTauSec <= 0.0 || c.faultConfirmSec <= 0.0 || c.qDeadzoneRpm < 0.0) {
                 Config def = new Config();
                 def.loadStatus = "parse error (invalid physical bounds) -> defaults";
                 return def;
@@ -854,7 +858,10 @@ public final class FsaShooterCore {
                 } else if (cfg.bangBandRpm > 0.0 && err < -cfg.bangBandRpm) {
                     rawBase = lo;
                 } else {
-                    double quad = cfg.kQ > 0.0 ? (cfg.kQ * gBoost) * err * Math.abs(err) : 0.0;
+                    double qErr = cfg.qDeadzoneRpm > 0.0
+                            ? (Math.abs(err) > cfg.qDeadzoneRpm ? Math.copySign(Math.abs(err) - cfg.qDeadzoneRpm, err) : 0.0)
+                            : err;
+                    double quad = cfg.kQ > 0.0 ? (cfg.kQ * gBoost) * qErr * Math.abs(qErr) : 0.0;
                     rawBase = ff + kpEff * err + quad + iTerm + dTerm;
                 }
                 double base = cfg.fullVoltageComp ? rawBase * nomV / vRaw : rawBase;
