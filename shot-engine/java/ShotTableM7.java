@@ -20,14 +20,14 @@ import java.io.InputStream;
  *
  * <p>Quick FTC drop-in usage:
  * <pre>{@code
- * // From TeamCode/src/main/resources/m7_shot_table.bin:
+ * // From TeamCode/src/main/resources/messi7_shot_table.bin:
  * ShotTableM7 table = ShotTableM7.loadFromResource();
  *
- * // Or from Android assets (TeamCode/src/main/assets/m7_shot_table.bin):
- * ShotTableM7 table = ShotTableM7.load(hardwareMap.appContext.getAssets().open("m7_shot_table.bin"));
+ * // Or from Android assets (TeamCode/src/main/assets/messi7_shot_table.bin):
+ * ShotTableM7 table = ShotTableM7.load(hardwareMap.appContext.getAssets().open("messi7_shot_table.bin"));
  *
- * // Or from Control Hub storage (/sdcard/FIRST/m7_shot_table.bin):
- * ShotTableM7 table = ShotTableM7.loadFromFile(new File("/sdcard/FIRST/m7_shot_table.bin"));
+ * // Or from Control Hub storage (/sdcard/FIRST/messi7_shot_table.bin):
+ * ShotTableM7 table = ShotTableM7.loadFromFile(new File("/sdcard/FIRST/messi7_shot_table.bin"));
  *
  * // Zero-allocation hot-path lookup inside OpMode loop:
  * ShotTableM7.Result shot = new ShotTableM7.Result();
@@ -43,7 +43,7 @@ import java.io.InputStream;
 public final class ShotTableM7 {
     public static final int MAGIC = 0x4D375354; // "M7ST"
     public static final int VERSION = 1;
-    public static final String DEFAULT_RESOURCE_PATH = "/m7_shot_table.bin";
+    public static final String DEFAULT_RESOURCE_PATH = "/messi7_shot_table.bin";
     public static final String RESOURCE_PATH = DEFAULT_RESOURCE_PATH;
 
     private static final double MAX_AIM_BIAS = 0.85;
