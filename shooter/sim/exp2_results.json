@@ -263,7 +263,7 @@
         "learned_b0_scale_med": null,
         "learned_u_bias_med": null
       },
-      "HMM_AdaptiveFSA_KeepFSA": {
+      "HMM_AdaptiveFSA_RecoveryFSA": {
         "fault_detect_med_ms": 344.3,
         "ss_rpm_err": -5.7,
         "pow_p2p": 0.17,
@@ -275,7 +275,7 @@
         "learned_b0_scale_med": 1.0,
         "learned_u_bias_med": 0.136
       },
-      "MMAE_AdaptiveFSA_KeepFSA": {
+      "MMAE_AdaptiveFSA_RecoveryFSA": {
         "fault_detect_med_ms": 316.9,
         "ss_rpm_err": 5.7,
         "pow_p2p": 0.188,
@@ -337,7 +337,7 @@
         "learned_b0_scale_med": null,
         "learned_u_bias_med": null
       },
-      "HMM_AdaptiveFSA_KeepFSA": {
+      "HMM_AdaptiveFSA_RecoveryFSA": {
         "fault_detect_med_ms": 494.8,
         "ss_rpm_err": -11.3,
         "pow_p2p": 0.181,
@@ -349,7 +349,7 @@
         "learned_b0_scale_med": 1.0,
         "learned_u_bias_med": 0.142
       },
-      "MMAE_AdaptiveFSA_KeepFSA": {
+      "MMAE_AdaptiveFSA_RecoveryFSA": {
         "fault_detect_med_ms": 246.7,
         "ss_rpm_err": 0.6,
         "pow_p2p": 0.146,
@@ -411,7 +411,7 @@
         "learned_b0_scale_med": null,
         "learned_u_bias_med": null
       },
-      "HMM_AdaptiveFSA_KeepFSA": {
+      "HMM_AdaptiveFSA_RecoveryFSA": {
         "fault_detect_med_ms": 323.1,
         "ss_rpm_err": 2.6,
         "pow_p2p": 0.145,
@@ -423,7 +423,7 @@
         "learned_b0_scale_med": 0.96,
         "learned_u_bias_med": 0.065
       },
-      "MMAE_AdaptiveFSA_KeepFSA": {
+      "MMAE_AdaptiveFSA_RecoveryFSA": {
         "fault_detect_med_ms": 420.3,
         "ss_rpm_err": 1.9,
         "pow_p2p": 0.168,
@@ -485,7 +485,7 @@
         "learned_b0_scale_med": null,
         "learned_u_bias_med": null
       },
-      "HMM_AdaptiveFSA_KeepFSA": {
+      "HMM_AdaptiveFSA_RecoveryFSA": {
         "fault_detect_med_ms": 873.1,
         "ss_rpm_err": -58.8,
         "pow_p2p": 0.232,
@@ -497,7 +497,7 @@
         "learned_b0_scale_med": 1.0,
         "learned_u_bias_med": 0.134
       },
-      "MMAE_AdaptiveFSA_KeepFSA": {
+      "MMAE_AdaptiveFSA_RecoveryFSA": {
         "fault_detect_med_ms": 278.1,
         "ss_rpm_err": 9.0,
         "pow_p2p": 0.189,

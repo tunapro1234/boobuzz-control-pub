@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Experiment 2: Zero-Overshoot WriteStamp FSA, HMM_Duration Predictor,
-Oracle Physical Limits, and KeepFSA Online (u_bias, b0_hat) Fault Adaptation.
+Oracle Physical Limits, and RecoveryFSA Online (u_bias, b0_hat) Fault Adaptation.
 
 Investigates 3 core design questions with paired Monte Carlo benchmarks:
   Q1: Exact mechanism of IMM3_SoftFSA (continuous weighting + read-time/full-buffer decay)
@@ -11,8 +11,8 @@ Investigates 3 core design questions with paired Monte Carlo benchmarks:
       Rec < 200 ms, B2 ~ 0 RPM, 7x lower chatter), compared against Baseline_FSA,
       old SoftFSA, and Oracle_BallKnow on S0_Nominal & S2_Noise3x.
   Q3: Mechanism Fault Recovery (F1..F4) with Oracle_PhysicalLimit baseline,
-      KeepFSA online (u_bias, b0_hat) controllers (HMM_AdaptiveFSA_KeepFSA &
-      MMAE_AdaptiveFSA_KeepFSA), reporting BOTH Single-Ball and 4-Ball Burst recovery.
+      RecoveryFSA online (u_bias, b0_hat) controllers (HMM_AdaptiveFSA_RecoveryFSA &
+      MMAE_AdaptiveFSA_RecoveryFSA), reporting BOTH Single-Ball and 4-Ball Burst recovery.
 
 """
 
@@ -352,7 +352,7 @@ class CtrlOracleBallKnow(FSABaseController):
 
 
 # =============================================================================
-# 3. Question 3 Controllers: Oracle_PhysicalLimit & Decoupled KeepFSA Adaptive
+# 3. Question 3 Controllers: Oracle_PhysicalLimit & Decoupled RecoveryFSA Adaptive
 # =============================================================================
 class CtrlOraclePhysicalLimit(FSABaseController):
     """
@@ -593,9 +593,9 @@ class OnlineBiasGainEstimator:
             self.b0_hat += (1.0 - math.exp(-dt / 0.25)) * (NOM_B0 * prior_b0_scale - self.b0_hat)
 
 
-class CtrlAdaptiveFSAKeepFSA(FSABaseController):
+class CtrlAdaptiveFSARecoveryFSA(FSABaseController):
     """
-    KeepFSA Adaptive Fault Controller (works with HMM_Duration OR MMAE_KalmanBank!):
+    RecoveryFSA Adaptive Fault Controller (works with HMM_Duration OR MMAE_KalmanBank!):
       - Keeps FULL FSA horizon active (`L_ctrl + tau_f`, NEVER disables FSA!).
       - Uses WriteStamp ball discounting + calm kQ=0.30x (zero overshoot & 7x lower chatter!).
       - Holds confirmed fault belief persistently across 4-ball bursts (real faults don't
@@ -966,7 +966,7 @@ def main():
     # PART B: Mechanism Fault Recovery Table (F1..F4) — 1-Ball & 4-Ball Burst vs Oracle!
     # =========================================================================
     print("\n" + "=" * 116)
-    print("TABLE B: MECHANISM FAULT RECOVERY (1-Ball vs 4-Ball Burst — KeepFSA Online Estimator vs Oracle_PhysicalLimit)")
+    print("TABLE B: MECHANISM FAULT RECOVERY (1-Ball vs 4-Ball Burst — RecoveryFSA Online Estimator vs Oracle_PhysicalLimit)")
     print("=" * 116)
     table_b = {}
     for fcfg in FAULTS:
@@ -975,12 +975,12 @@ def main():
             FSABaseController(),
             CtrlFaultAdaptFFBoostDeRate(),
             CtrlMMAEAdaptiveFSA(),
-            CtrlAdaptiveFSAKeepFSA(
-                "HMM_AdaptiveFSA_KeepFSA", DecHMMDuration(), use_det_b0_prior=False,
+            CtrlAdaptiveFSARecoveryFSA(
+                "HMM_AdaptiveFSA_RecoveryFSA", DecHMMDuration(), use_det_b0_prior=False,
                 alpha_ws=0.65, kq_scale=0.30,
             ),
-            CtrlAdaptiveFSAKeepFSA(
-                "MMAE_AdaptiveFSA_KeepFSA", DecMMAEKalmanBank(), use_det_b0_prior=True,
+            CtrlAdaptiveFSARecoveryFSA(
+                "MMAE_AdaptiveFSA_RecoveryFSA", DecMMAEKalmanBank(), use_det_b0_prior=True,
                 alpha_ws=0.65, kq_scale=0.30,
             ),
             CtrlOraclePhysicalLimit(),

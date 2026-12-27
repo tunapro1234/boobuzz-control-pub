@@ -3,54 +3,82 @@ package org.firstinspires.ftc.teamcode;
 import com.qualcomm.hardware.lynx.LynxModule;
 import com.qualcomm.robotcore.eventloop.opmode.OpMode;
 import com.qualcomm.robotcore.eventloop.opmode.TeleOp;
+import com.qualcomm.robotcore.hardware.DcMotor;
 import com.qualcomm.robotcore.hardware.DcMotorEx;
+import com.qualcomm.robotcore.hardware.DcMotorSimple;
 import com.qualcomm.robotcore.hardware.VoltageSensor;
 import com.qualcomm.robotcore.util.Range;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
- * Automated, zero-dependency FTC Shooter Tunar (NO feeder or balls needed!).
- * Drop FsaShooter.java + ShooterTunarOpMode.java into TeamCode, edit the config lines below,
- * select "Shooter Tunar" on Driver Station, and press A.
+ * Standalone Stage-1 FTC Shooter Tunar (zero external dependencies; no feeder or balls needed).
  *
- * Stages:
- *   0 MOTOR    - Single-motor health, encoder & direction check (1 or 2 motors)
- *   1 FF       - Auto-breakaway open-loop sweep -> 12V-equivalent linear kS, kV fit
- *   2 PLANT    - High-power pulse + step-down -> exact deadTime (L), plantAccel (b0), coastTau
- *   3 NOISE    - FF-only steady hold -> detrended encoder noiseStdRpm & loop dtMean
- *   4 VALIDATE - Live step + 100 ms drop-recovery shootout: FSA_DELAY vs FSA_CLASSIC vs SIMC_PI
- *   DONE       - Atomically saves JSON + prints 1-line copy-paste setGains(...) to Driver Station
+ * <p>Drives {@link FsaShooterCore} directly against your flywheel and runs a complete automated
+ * identification, validation, and in-memory fault-recovery comparison pipeline:
+ * <ol>
+ *   <li>MOTOR      - Single-motor health, encoder &amp; direction check (1 or 2 motors)</li>
+ *   <li>FF         - Auto-breakaway open-loop sweep -> 12 V-equivalent linear kS, kV fit</li>
+ *   <li>PLANT      - Coast-down + high-power pulse + step-down -> deadTime (L), plantAccel (b0), coastTau</li>
+ *   <li>NOISE      - FF-only steady hold -> detrended encoder noiseStdRpm &amp; loop dtMean</li>
+ *   <li>VALIDATE   - Live step + 100 ms drop-recovery shootout: FSA_DELAY vs FSA_CLASSIC vs SIMC_PI,
+ *                    then atomically saves healthy {@value FsaShooterCore#DEFAULT_JSON_PATH}</li>
+ *   <li>FAULT_TEST - In-memory sabotaged-FF head-to-head: RecoveryFSA vs Simple PIDF
+ *                    (NEVER overwrites the saved healthy JSON on disk)</li>
+ *   <li>DONE       - Reports saved healthy config &amp; FaultTest metrics (X = retest faults, A = full rerun)</li>
+ * </ol>
  *
- * Out-of-the-box ball handling: FsaShooter uses causal DelayAligned_DuBall + physics inertia
- * auto-drop (0.024 * plantAccel), so BallTunarOpMode is purely optional fine-tuning.
+ * <p>Controls: A = start / full retry, X = retest faults (on DONE), B or Y = instant E-stop.
  */
-@TeleOp(name = "Shooter Tunar", group = "Tunar")
+@TeleOp(name = "ShooterTunar", group = "Tunar")
 public class ShooterTunarOpMode extends OpMode {
-    // ==================== EDIT ONLY THESE LINES ====================
+    // ==================== EDIT THESE HARDWARE CONSTANTS ====================
     private static final String  MOTOR_1_NAME      = "shooter1";
     private static final boolean MOTOR_1_REVERSE   = false;
     private static final String  MOTOR_2_NAME      = "shooter2"; // "" for 1-motor shooter
     private static final boolean MOTOR_2_REVERSE   = true;
-    private static final String  ENCODER_PORT_NAME = "";         // "" = use MOTOR_1_NAME
+    private static final String  ENCODER_PORT_NAME = "";         // "" = encoder on MOTOR_1_NAME
     private static final boolean ENCODER_REVERSE   = false;
-    private static final double  TICKS_PER_REV     = 28.0;       // 28=YellowJacket, 2048=Cypher, 8192=RevThroughBore
+    private static final double  TICKS_PER_REV     = 28.0;       // 8192 REV Through Bore, 2048 Cypher, 28 bare motor
     private static final double  GEAR_RATIO        = 1.0;        // flywheel revolutions per encoder revolution
     private static final double  WORKING_RPM_MIN   = 800.0;
-    private static final double  WORKING_RPM_MAX   = 1600.0;
-    private static final String  OUTPUT_JSON_PATH  = FsaShooter.DEFAULT_JSON_PATH;
-    // ===============================================================
+    private static final double  WORKING_RPM_MAX   = 1800.0;
+    private static final double  SWEEP_RPM_CAP     = 2400.0;
+    private static final double  MAX_RPM           = 6000.0;
+    private static final double  FAULT_CONFIRM_SEC = 1.0;
+    private static final String  OUTPUT_JSON_PATH  = FsaShooterCore.DEFAULT_JSON_PATH;
+    // =======================================================================
 
-    private enum Stage { IDLE, MOTOR, FF, PLANT, NOISE, VALIDATE, DONE, ABORTED }
+    private static final double NOMINAL_VOLTAGE = 12.0;
+    private static final double MIN_VOLTAGE = 9.0;
+    private static final double MAX_VOLTAGE = 14.0;
+    private static final long VOLTAGE_POLL_NS = 50_000_000L;
 
-    private FsaShooter shooter;
+    private enum Stage { IDLE, MOTOR, FF, PLANT, NOISE, VALIDATE, FAULT_TEST, DONE, ABORTED }
+    private enum MotorMask { BOTH, MOTOR1, MOTOR2 }
+
+    // Hardware & controller core
+    private DcMotorEx motor1;
+    private DcMotorEx motor2;
+    private DcMotorEx encoderMotor;
+    private VoltageSensor voltageSensor;
+    private FsaShooterCore core;
+    private MotorMask motorMask = MotorMask.BOTH;
+    private double lastWritten1 = Double.NaN;
+    private double lastWritten2 = Double.NaN;
+    private double batteryV = NOMINAL_VOLTAGE;
+    private long lastVoltNs = 0L;
+    private long lastUpdateNs = 0L;
+
+    // State machine
     private Stage stage = Stage.IDLE;
     private int phase;
     private double tPhase, tApply = Double.NaN, prevLoopT = Double.NaN;
     private String stageDesc = "ready", abortReason = "", saveStatus = "";
-    private boolean prevA, prevY;
+    private boolean prevA, prevB, prevX, prevY;
 
     // Stage 0: MOTOR
     private double m1Peak, m2Peak, m2Max, m2Min, rpmAtPhase2Start, mPeak;
@@ -81,13 +109,31 @@ public class ShooterTunarOpMode extends OpMode {
 
     // Stage 4: VALIDATE (3 candidates)
     private final List<String> candNames = new ArrayList<>();
-    private final List<FsaShooter.Config> cands = new ArrayList<>();
+    private final List<FsaShooterCore.Config> cands = new ArrayList<>();
     private final List<Double> candScores = new ArrayList<>();
     private final List<double[]> valHi = new ArrayList<>(), valRec = new ArrayList<>();
     private int candIdx;
 
-    private FsaShooter.Config finalCfg;
+    private FsaShooterCore.Config finalCfg;
+    private FsaShooterCore.Config savedCfg;
+    private boolean savedOk = false;
     private String finalWinnerName = "FSA_DELAY";
+
+    // Stage 5: FAULT_TEST (in-memory sabotaged FF: RecoveryFSA vs Simple PIDF; never written to disk)
+    private FsaShooterCore.Config faultBadCfg;
+    private double faultTestRpm = 1200.0;
+    private double recFsaConfirmSec = Double.NaN;
+    private double recFsaFinalErrRpm = Double.NaN;
+    private double recFsaMaxOverRpm = 0.0;
+    private boolean recFsaReachedReady = false;
+    private double pidfSettleSec = Double.NaN;
+    private double pidfSettledSince = Double.NaN;
+    private double pidfFinalErrRpm = Double.NaN;
+    private double pidfMaxOverRpm = 0.0;
+    private boolean pidfReachedReady = false;
+    private double faultTailErrSum = 0.0;
+    private int faultTailErrCnt = 0;
+    private boolean faultTestDone = false;
 
     @Override
     public void init() {
@@ -95,24 +141,31 @@ public class ShooterTunarOpMode extends OpMode {
             hub.setBulkCachingMode(LynxModule.BulkCachingMode.AUTO);
         }
 
-        DcMotorEx m1 = hardwareMap.get(DcMotorEx.class, MOTOR_1_NAME);
-        DcMotorEx m2 = (MOTOR_2_NAME != null && !MOTOR_2_NAME.trim().isEmpty())
+        motor1 = hardwareMap.get(DcMotorEx.class, MOTOR_1_NAME);
+        motor2 = (MOTOR_2_NAME != null && !MOTOR_2_NAME.trim().isEmpty())
                 ? hardwareMap.get(DcMotorEx.class, MOTOR_2_NAME.trim()) : null;
-        DcMotorEx enc = (ENCODER_PORT_NAME != null && !ENCODER_PORT_NAME.trim().isEmpty())
-                ? hardwareMap.get(DcMotorEx.class, ENCODER_PORT_NAME.trim()) : m1;
-        VoltageSensor vs = FsaShooter.selectVoltageSensor(hardwareMap);
+        encoderMotor = (ENCODER_PORT_NAME != null && !ENCODER_PORT_NAME.trim().isEmpty())
+                ? hardwareMap.get(DcMotorEx.class, ENCODER_PORT_NAME.trim()) : motor1;
+        voltageSensor = selectVoltageSensor();
 
-        shooter = new FsaShooter(m1, m2, enc, TICKS_PER_REV, vs)
-                .setVoltageSensors(hardwareMap.voltageSensor)
-                .setDirections(MOTOR_1_REVERSE, MOTOR_2_REVERSE)
-                .setGearRatio(GEAR_RATIO)
-                .setEncoderReversed(ENCODER_REVERSE);
-        shooter.config().maxRpm = Math.max(2500.0, WORKING_RPM_MAX * 2.0);
+        configureMotor(motor1, MOTOR_1_REVERSE);
+        if (motor2 != null) {
+            configureMotor(motor2, MOTOR_2_REVERSE);
+        }
+        pollVoltage(System.nanoTime());
+
+        core = new FsaShooterCore(makeBaseConfig());
         rpmWork = 0.5 * (WORKING_RPM_MIN + WORKING_RPM_MAX);
         rpmLow = Math.max(250.0, 0.65 * WORKING_RPM_MIN);
-        rpmHigh = WORKING_RPM_MAX * 0.90;
+        rpmHigh = Math.min(SWEEP_RPM_CAP * 0.90, WORKING_RPM_MAX * 0.90);
         telemetry.setMsTransmissionInterval(100);
         showTelemetry();
+    }
+
+    private static void configureMotor(DcMotorEx motor, boolean reversed) {
+        motor.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
+        motor.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.FLOAT);
+        motor.setDirection(reversed ? DcMotorSimple.Direction.REVERSE : DcMotorSimple.Direction.FORWARD);
     }
 
     @Override
@@ -122,65 +175,137 @@ public class ShooterTunarOpMode extends OpMode {
         prevLoopT = t;
 
         boolean aEdge = gamepad1.a && !prevA; prevA = gamepad1.a;
+        boolean bEdge = gamepad1.b && !prevB; prevB = gamepad1.b;
+        boolean xEdge = gamepad1.x && !prevX; prevX = gamepad1.x;
         boolean yEdge = gamepad1.y && !prevY; prevY = gamepad1.y;
 
-        if (yEdge && stage != Stage.IDLE && stage != Stage.DONE && stage != Stage.ABORTED) {
-            abort("Stopped by driver (Y)");
+        if ((bEdge || yEdge) && stage != Stage.IDLE && stage != Stage.DONE && stage != Stage.ABORTED) {
+            abort(stage == Stage.FAULT_TEST && savedOk
+                    ? "FaultTest stopped by driver (B/Y) - healthy JSON already saved"
+                    : "Stopped by driver (B/Y)");
         }
 
-        shooter.update();
+        updateShooter();
         if (Double.isNaN(tApply)) tApply = t;
 
         switch (stage) {
             case IDLE:
-            case DONE:
-            case ABORTED:
                 if (aEdge) startMotor(t);
                 break;
-            case MOTOR:    stepMotor(t); break;
-            case FF:       stepFF(t); break;
-            case PLANT:    stepPlant(t); break;
-            case NOISE:    stepNoise(t, loopDt); break;
-            case VALIDATE: stepValidate(t); break;
+            case DONE:
+                if (aEdge) startMotor(t);
+                else if (xEdge && savedCfg != null) startFaultTest(t);
+                break;
+            case ABORTED:
+                if (aEdge) startMotor(t);
+                else if (xEdge && savedCfg != null && savedOk) startFaultTest(t);
+                break;
+            case MOTOR:      stepMotor(t); break;
+            case FF:         stepFF(t); break;
+            case PLANT:      stepPlant(t); break;
+            case NOISE:      stepNoise(t, loopDt); break;
+            case VALIDATE:   stepValidate(t); break;
+            case FAULT_TEST: stepFaultTest(t); break;
         }
         showTelemetry();
     }
 
     @Override
     public void stop() {
-        if (shooter != null) shooter.stop();
+        stopShooter();
+    }
+
+    // ==================== Hardware / Core Bridge ====================
+    /** Prefers Control Hub and skips Servo Hub to avoid 250 ms Lynx GetADC stalls. */
+    private VoltageSensor selectVoltageSensor() {
+        VoltageSensor fallback = null;
+        for (Map.Entry<String, VoltageSensor> e : hardwareMap.voltageSensor.entrySet()) {
+            String name = e.getKey();
+            if (name != null && name.contains("Servo Hub")) continue;
+            if (name != null && name.contains("Control Hub")) return e.getValue();
+            if (fallback == null) fallback = e.getValue();
+        }
+        return fallback;
+    }
+
+    private void pollVoltage(long nowNs) {
+        if (lastVoltNs != 0L && nowNs - lastVoltNs < VOLTAGE_POLL_NS) return;
+        if (voltageSensor != null) {
+            double v = voltageSensor.getVoltage();
+            if (Double.isFinite(v) && v > 1.0 && v < 20.0) {
+                batteryV = v;
+            }
+        }
+        lastVoltNs = nowNs;
+    }
+
+    private void updateShooter() {
+        long nowNs = System.nanoTime();
+        double dt = lastUpdateNs == 0L ? 0.0 : Math.min(0.10, Math.max(0.0, (nowNs - lastUpdateNs) * 1e-9));
+        lastUpdateNs = nowNs;
+        pollVoltage(nowNs);
+
+        int encPos = encoderMotor != null ? encoderMotor.getCurrentPosition() : 0;
+        double hubVel = encoderMotor != null ? encoderMotor.getVelocity() : 0.0;
+        double out = core.update(encPos, hubVel, batteryV, false, dt, nowNs * 1e-9);
+
+        double p1 = (core.mode() == FsaShooterCore.Mode.OPEN_LOOP && motorMask == MotorMask.MOTOR2) ? 0.0 : out;
+        double p2 = (core.mode() == FsaShooterCore.Mode.OPEN_LOOP && motorMask == MotorMask.MOTOR1) ? 0.0 : out;
+        writePowers(p1, p2, false);
+    }
+
+    private void stopShooter() {
+        motorMask = MotorMask.BOTH;
+        if (core != null) core.stop();
+        writePowers(0.0, 0.0, true);
+    }
+
+    private void writePowers(double p1, double p2, boolean force) {
+        if (motor1 != null && (force || Double.isNaN(lastWritten1) || Math.abs(p1 - lastWritten1) > 1e-3)) {
+            motor1.setPower(p1);
+            lastWritten1 = p1;
+        }
+        if (motor2 != null && (force || Double.isNaN(lastWritten2) || Math.abs(p2 - lastWritten2) > 1e-3)) {
+            motor2.setPower(p2);
+            lastWritten2 = p2;
+        }
+    }
+
+    private boolean hasSecondMotor() {
+        return motor2 != null;
     }
 
     // ==================== Stage 0: MOTOR ====================
     private void startMotor(double t) {
-        if (WORKING_RPM_MIN <= 0.0 || WORKING_RPM_MIN >= WORKING_RPM_MAX) {
+        if (WORKING_RPM_MIN <= 0.0 || WORKING_RPM_MIN >= WORKING_RPM_MAX || WORKING_RPM_MAX > SWEEP_RPM_CAP) {
             abort(String.format(Locale.US,
-                    "Invalid RPM range (MIN=%.0f >= MAX=%.0f) -> fix constants", WORKING_RPM_MIN, WORKING_RPM_MAX));
+                    "Invalid RPM range (MIN=%.0f MAX=%.0f CAP=%.0f) -> fix constants",
+                    WORKING_RPM_MIN, WORKING_RPM_MAX, SWEEP_RPM_CAP));
             return;
         }
         enter(Stage.MOTOR, t, "checking motor 1");
         m1Peak = 0.0; m2Peak = 0.0; m2Max = -1e9; m2Min = 1e9; rpmAtPhase2Start = 0.0; mPeak = 0.0;
-        cmdOpen(0.55, FsaShooter.MotorMask.MOTOR1);
+        cmdOpen(0.55, MotorMask.MOTOR1);
     }
 
     private void stepMotor(double t) {
-        double rpm = shooter.rpm();
+        double rpm = core.rpm();
         double maxTestRpm = Math.max(450.0, 0.45 * WORKING_RPM_MAX);
         if (phase == 0) {
             if (Math.abs(rpm) > Math.abs(mPeak)) mPeak = rpm;
             double dt = t - tApply;
             if (dt >= 1.10 || (dt >= 0.25 && Math.abs(rpm) >= maxTestRpm)) {
-                m1Peak = mPeak; phase = 1; tPhase = t; shooter.stop();
+                m1Peak = mPeak; phase = 1; tPhase = t; stopShooter();
                 stageDesc = "coasting after motor 1";
             }
         } else if (phase == 1) {
             if ((t - tPhase >= 0.45 && Math.abs(rpm) < 30.0) || t - tPhase >= 6.0) {
-                if (shooter.hasSecondMotor()) {
+                if (hasSecondMotor()) {
                     rpmAtPhase2Start = rpm;
                     m2Max = rpm;
                     m2Min = rpm;
                     phase = 2; tPhase = t; stageDesc = "checking motor 2";
-                    cmdOpen(0.55, FsaShooter.MotorMask.MOTOR2);
+                    cmdOpen(0.55, MotorMask.MOTOR2);
                 } else {
                     finishMotor(t);
                 }
@@ -191,7 +316,7 @@ public class ShooterTunarOpMode extends OpMode {
             double dt = t - tApply;
             if (dt >= 1.10 || (dt >= 0.25 && Math.abs(rpm - rpmAtPhase2Start) >= maxTestRpm)) {
                 m2Peak = (m2Min <= -50.0 && Math.abs(m2Min) > Math.abs(m2Max)) ? m2Min : m2Max;
-                phase = 3; tPhase = t; shooter.stop();
+                phase = 3; tPhase = t; stopShooter();
                 stageDesc = "coasting after motor 2";
             }
         } else {
@@ -201,8 +326,8 @@ public class ShooterTunarOpMode extends OpMode {
 
     private void finishMotor(double t) {
         if (m1Peak < -50.0) {
-            if (shooter.hasSecondMotor() && m2Peak > 50.0) {
-                abort("Encoder negative on M1 -> flip ENCODER_REVERSE (and check MOTOR_2_REVERSE)");
+            if (hasSecondMotor() && m2Peak > 50.0) {
+                abort("Motor 1 reversed (opposing M2) -> flip MOTOR_1_REVERSE");
             } else {
                 abort("Encoder negative -> flip ENCODER_REVERSE");
             }
@@ -212,7 +337,7 @@ public class ShooterTunarOpMode extends OpMode {
             abort("Motor 1 / encoder dead -> check wiring");
             return;
         }
-        if (shooter.hasSecondMotor()) {
+        if (hasSecondMotor()) {
             double m2Gain = m2Peak - rpmAtPhase2Start;
             if (m2Peak <= -50.0) {
                 abort("Motor 2 reversed -> flip MOTOR_2_REVERSE");
@@ -240,8 +365,8 @@ public class ShooterTunarOpMode extends OpMode {
     }
 
     private void stepFF(double t) {
-        double rpm = shooter.rpm(), raw = shooter.rawRpm(), v = shooter.batteryVoltage();
-        double u12Act = shooter.power() * Range.clip(v, 8.0, 14.5) / 12.0;
+        double rpm = core.rpm(), raw = core.rawRpm(), v = core.batteryVoltage();
+        double u12Act = core.power() * Range.clip(v, MIN_VOLTAGE, MAX_VOLTAGE) / NOMINAL_VOLTAGE;
         if (!ffBrokenAway) {
             stageDesc = String.format(Locale.US, "breakaway u=%.2f", ffU);
             if (rpm > 120.0) {
@@ -261,7 +386,7 @@ public class ShooterTunarOpMode extends OpMode {
         if (st[0] < -80.0) { abort("RPM went negative during FF sweep"); return; }
 
         double nextU = ffU + 0.05;
-        boolean hitCeiling = st[0] >= WORKING_RPM_MAX * 1.25 && ffPts.size() >= 4;
+        boolean hitCeiling = st[0] >= Math.min(SWEEP_RPM_CAP, WORKING_RPM_MAX * 1.25) && ffPts.size() >= 4;
         if (nextU > 0.955 || hitCeiling) finishFF(t);
         else { ffU = nextU; cmdOpenU(ffU); resetHold(t); }
     }
@@ -274,7 +399,7 @@ public class ShooterTunarOpMode extends OpMode {
         fitKS = fit[0];
         fitKV = fit[1];
         double maxFeasible = Math.max(WORKING_RPM_MIN + 150.0, (0.92 - fitKS) / fitKV);
-        rpmHigh = Math.min(WORKING_RPM_MAX * 0.92, maxFeasible);
+        rpmHigh = Math.min(Math.min(WORKING_RPM_MAX * 0.92, SWEEP_RPM_CAP * 0.92), maxFeasible);
         rpmLow = Math.min(rpmHigh - 150.0, Math.max(250.0, 0.65 * WORKING_RPM_MIN));
         rpmWork = Range.clip(0.5 * (WORKING_RPM_MIN + WORKING_RPM_MAX), rpmLow + 80.0, rpmHigh);
         startPlant(t);
@@ -288,14 +413,14 @@ public class ShooterTunarOpMode extends OpMode {
         uL = Range.clip(uFor(rpmLow), 0.10, 0.80);
         uH = Range.clip(uFor(rpmHigh), Math.min(0.92, uL + 0.12), 0.92);
         pulseU = Math.min(0.95, Math.max(uH + 0.15, uL + 0.30));
-        phase = (shooter.rpm() > rpmLow + 80.0) ? -1 : 0;
-        if (phase < 0) cmdOpen(0.0, FsaShooter.MotorMask.BOTH);
+        phase = (core.rpm() > rpmLow + 80.0) ? -1 : 0;
+        if (phase < 0) cmdOpen(0.0, MotorMask.BOTH);
         else { cmdOpenU(uL); resetHold(t); stageDesc = "settling base RPM"; }
     }
 
     private void stepPlant(double t) {
-        double rpm = shooter.rpm(), raw = shooter.rawRpm(), v = shooter.batteryVoltage();
-        double u12Act = shooter.power() * Range.clip(v, 8.0, 14.5) / 12.0;
+        double rpm = core.rpm(), raw = core.rawRpm(), v = core.batteryVoltage();
+        double u12Act = core.power() * Range.clip(v, MIN_VOLTAGE, MAX_VOLTAGE) / NOMINAL_VOLTAGE;
         double holdTimeout = Math.max(4.5, 4.0 * coastTau);
 
         if (phase < 0) {
@@ -308,7 +433,7 @@ public class ShooterTunarOpMode extends OpMode {
             return;
         }
         if (phase == 0) {
-            pulsePre.add(new double[]{t, raw, shooter.power(), v});
+            pulsePre.add(new double[]{t, raw, core.power(), v});
             while (pulsePre.size() > 2 && t - pulsePre.get(0)[0] > 0.25) {
                 pulsePre.remove(0);
             }
@@ -320,7 +445,7 @@ public class ShooterTunarOpMode extends OpMode {
             return;
         }
         if (phase == 1) {
-            pulseWin.add(new double[]{t, raw, shooter.power(), v});
+            pulseWin.add(new double[]{t, raw, core.power(), v});
             if (t - tApply >= 0.40 || rpm >= rpmHigh) {
                 pulseEndT = t; phase = 2; tPhase = t; stepWin.clear();
                 stageDesc = "settling high RPM";
@@ -331,7 +456,7 @@ public class ShooterTunarOpMode extends OpMode {
         }
         if (phase == 2) {
             if (!Double.isNaN(pulseEndT) && t - pulseEndT <= 0.25) {
-                pulseWin.add(new double[]{t, raw, shooter.power(), v});
+                pulseWin.add(new double[]{t, raw, core.power(), v});
             }
             if (!addHold(t, rpm, raw, v, u12Act, holdTimeout)) return;
             y0Dn = holdStats()[0];
@@ -363,19 +488,20 @@ public class ShooterTunarOpMode extends OpMode {
     private void startNoise(double t) {
         enter(Stage.NOISE, t, String.format(Locale.US, "settling FF hold @ %.0f RPM", rpmWork));
         noiseT.clear(); noiseRaw.clear(); noiseFilt.clear(); noiseDts.clear();
-        FsaShooter.Config ffOnly = makeBaseConfig();
+        FsaShooterCore.Config ffOnly = makeBaseConfig();
         ffOnly.kP = 0.0; ffOnly.kI = 0.0; ffOnly.kQ = 0.0; ffOnly.deadTimeSec = 0.0;
         ffOnly.ballDetectionEnabled = false;
-        shooter.setConfig(ffOnly);
-        shooter.resetController();
-        shooter.setTargetRpm(rpmWork);
+        core.setConfig(ffOnly);
+        core.resetController();
+        motorMask = MotorMask.BOTH;
+        core.setTargetRpm(rpmWork);
         tApply = Double.NaN;
         resetHold(t);
     }
 
     private void stepNoise(double t, double loopDt) {
-        double rpm = shooter.rpm(), raw = shooter.rawRpm(), v = shooter.batteryVoltage();
-        double u12Act = shooter.power() * Range.clip(v, 8.0, 14.5) / 12.0;
+        double rpm = core.rpm(), raw = core.rawRpm(), v = core.batteryVoltage();
+        double u12Act = core.power() * Range.clip(v, MIN_VOLTAGE, MAX_VOLTAGE) / NOMINAL_VOLTAGE;
         if (phase == 0) {
             if (!addHold(t, rpm, raw, v, u12Act, Math.max(4.5, 4.0 * coastTau))) return;
             phase = 1; tPhase = t;
@@ -402,7 +528,7 @@ public class ShooterTunarOpMode extends OpMode {
     private void buildCandidatesAndValidate(double t) {
         candNames.clear(); cands.clear(); candScores.clear();
 
-        // Exact dt- & noise-invariant synthesis (exp4 verified across 20-120 Hz & 5 wheel classes)
+        // dt- and noise-invariant FSA synthesis
         double dead = Range.clip(deadTimeSec, 0.025, 0.140);
         double dtLoop = Range.clip(dtMean, 0.004, 0.100);
         double noiseEff = Math.max(2.0, noiseStdFilt / 1.5);
@@ -416,12 +542,12 @@ public class ShooterTunarOpMode extends OpMode {
         double kiFsa = Range.clip(0.0005 * (4463.0 / Math.max(200.0, plantB0)), 0.00025, 0.0012);
 
         // 1. FSA_DELAY (causal DelayAligned_DuBall + early-overlap ON, 0.30x kQ)
-        FsaShooter.Config cDa = makeBaseConfig();
+        FsaShooterCore.Config cDa = makeBaseConfig();
         cDa.kP = kpFsa; cDa.kI = kiFsa; cDa.kQ = kqWs;
         cDa.deadTimeSec = dead; cDa.plantAccel = plantB0; cDa.ballDetectionEnabled = true;
 
         // 2. FSA_CLASSIC (full noise-capped kQ, ball stamping OFF)
-        FsaShooter.Config cCl = makeBaseConfig();
+        FsaShooterCore.Config cCl = makeBaseConfig();
         cCl.kP = kpFsa; cCl.kI = kiFsa; cCl.kQ = kqCl;
         cCl.deadTimeSec = dead; cCl.plantAccel = plantB0; cCl.ballDetectionEnabled = false;
 
@@ -429,7 +555,7 @@ public class ShooterTunarOpMode extends OpMode {
         double lamPi = Math.max(3.0 * dead, 0.35 * plantTau);
         double kpPi = Math.min(plantTau / (plantK * (lamPi + dead)), 0.010 / Math.max(2.0, noiseStdFilt));
         double tiPi = Math.max(0.10, Math.min(plantTau, 4.0 * (lamPi + dead)));
-        FsaShooter.Config cPi = makeBaseConfig();
+        FsaShooterCore.Config cPi = makeBaseConfig();
         cPi.kP = kpPi; cPi.kI = kpPi / tiPi; cPi.kQ = 0.0;
         cPi.deadTimeSec = 0.0; cPi.plantAccel = plantB0; cPi.ballDetectionEnabled = false;
 
@@ -444,9 +570,10 @@ public class ShooterTunarOpMode extends OpMode {
 
     private void startValidateCandidate(double t) {
         phase = 0; valHi.clear(); valRec.clear();
-        shooter.setConfig(cands.get(candIdx));
-        shooter.resetController();
-        shooter.setTargetRpm(rpmLow);
+        core.setConfig(cands.get(candIdx).copy());
+        core.resetController();
+        motorMask = MotorMask.BOTH;
+        core.setTargetRpm(rpmLow);
         tApply = Double.NaN;
     }
 
@@ -455,18 +582,24 @@ public class ShooterTunarOpMode extends OpMode {
         String pName = phase == 0 ? "base" : phase == 1 ? "step" : phase == 2 ? "100ms drop" : "recover";
         stageDesc = String.format(Locale.US, "%d/%d %s (%s)", candIdx + 1, cands.size(), candNames.get(candIdx), pName);
 
-        boolean over = phase > 0 && shooter.rpm() > rpmHigh + Math.max(120.0, 0.15 * rpmHigh);
-        if (phase == 1) valHi.add(new double[]{el, shooter.rpm(), shooter.power()});
-        if (phase == 3) valRec.add(new double[]{el, shooter.rpm(), shooter.power()});
+        boolean over = phase > 0 && core.rpm() > rpmHigh + Math.max(120.0, 0.15 * rpmHigh);
+        if (phase == 1) valHi.add(new double[]{el, core.rpm(), core.power()});
+        if (phase == 3) valRec.add(new double[]{el, core.rpm(), core.power()});
 
         double baseDur = Range.clip(1.6 * plantTau, 1.8, 3.2);
         double stepDur = Range.clip(2.0 * plantTau, 2.2, 3.6);
         double dur = phase == 0 ? baseDur : phase == 1 ? stepDur : phase == 2 ? 0.100 : 1.8;
         if (!over && el < dur) return;
 
-        if (!over && phase == 0) { phase = 1; valHi.clear(); shooter.setTargetRpm(rpmHigh); tApply = Double.NaN; return; }
-        if (!over && phase == 1) { phase = 2; shooter.setOpenLoopPower(0.0); tApply = Double.NaN; return; }
-        if (!over && phase == 2) { phase = 3; valRec.clear(); shooter.setTargetRpm(rpmHigh); tApply = Double.NaN; return; }
+        if (!over && phase == 0) {
+            phase = 1; valHi.clear(); motorMask = MotorMask.BOTH; core.setTargetRpm(rpmHigh); tApply = Double.NaN; return;
+        }
+        if (!over && phase == 1) {
+            phase = 2; cmdOpen(0.0, MotorMask.BOTH); return;
+        }
+        if (!over && phase == 2) {
+            phase = 3; valRec.clear(); motorMask = MotorMask.BOTH; core.setTargetRpm(rpmHigh); tApply = Double.NaN; return;
+        }
 
         double readyTol = cands.get(candIdx).readyToleranceRpm;
         candScores.add(over ? Double.POSITIVE_INFINITY : scoreCandidate(valHi, valRec, rpmHigh, readyTol));
@@ -478,25 +611,145 @@ public class ShooterTunarOpMode extends OpMode {
     }
 
     private void finishAndSave(double t) {
-        shooter.stop();
+        stopShooter();
         int bestIdx = 0;
         for (int i = 1; i < candScores.size(); i++) {
             if (candScores.get(i) < candScores.get(bestIdx)) bestIdx = i;
         }
+        double bestScore = candScores.get(bestIdx);
+        if (!Double.isFinite(bestScore)) {
+            abort("All validation candidates failed/overshot -> not saved");
+            return;
+        }
         finalWinnerName = candNames.get(bestIdx);
-        finalCfg = cands.get(bestIdx);
-        // Preserve winning candidate's ballDetectionEnabled flag!
+        finalCfg = cands.get(bestIdx).copy();
         finalCfg.noiseStdRpm = noiseStdRaw;
-        finalCfg.expectedBallDropRpm = 0.0; // auto 0.024 * plantAccel (override anytime via BallTunarOpMode)
+        finalCfg.expectedBallDropRpm = 0.0;
         finalCfg.ballDropCalibRpm = 0.0;
         finalCfg.ballDurationSec = 0.080;
-        finalCfg.faultAutoRepairEnabled = false;
-        boolean ok = finalCfg.saveJson(OUTPUT_JSON_PATH);
-        saveStatus = (ok ? "SAVED -> " : "SAVE FAIL -> ") + OUTPUT_JSON_PATH;
+        finalCfg.ballDetectionEnabled = (finalCfg.deadTimeSec > 0.0);
+        finalCfg.faultAutoRepairEnabled = true;
+        finalCfg.faultConfirmSec = FAULT_CONFIRM_SEC;
+        finalCfg.maxRpm = MAX_RPM;
+        savedCfg = finalCfg.copy();
+        savedOk = FsaShooterCore.saveToFile(OUTPUT_JSON_PATH, savedCfg);
+        saveStatus = (savedOk ? "SAVED -> " : "SAVE FAIL -> ") + OUTPUT_JSON_PATH;
+        startFaultTest(t);
+    }
+
+    // ==================== Stage 5: FAULT_TEST (In-Memory Sabotaged FF) ====================
+    private void startFaultTest(double t) {
+        if (savedCfg == null) {
+            enter(Stage.DONE, t, "complete");
+            return;
+        }
+        // Build sabotaged in-memory copy ONLY; saved healthy JSON on disk is never modified
+        faultBadCfg = savedCfg.copy();
+        faultBadCfg.kS *= 0.60;
+        faultBadCfg.kV *= 0.65;
+        faultBadCfg.plantAccel *= 0.65;
+        faultBadCfg.faultAutoRepairEnabled = true;
+        faultBadCfg.faultConfirmSec = FAULT_CONFIRM_SEC;
+
+        faultTestRpm = Range.clip(0.5 * (WORKING_RPM_MIN + WORKING_RPM_MAX), WORKING_RPM_MIN, WORKING_RPM_MAX);
+        recFsaConfirmSec = Double.NaN;
+        recFsaFinalErrRpm = Double.NaN;
+        recFsaMaxOverRpm = 0.0;
+        recFsaReachedReady = false;
+        pidfSettleSec = Double.NaN;
+        pidfSettledSince = Double.NaN;
+        pidfFinalErrRpm = Double.NaN;
+        pidfMaxOverRpm = 0.0;
+        pidfReachedReady = false;
+        faultTailErrSum = 0.0;
+        faultTailErrCnt = 0;
+        faultTestDone = false;
+
+        enter(Stage.FAULT_TEST, t, String.format(Locale.US,
+                "1/2 RecoveryFSA @ %.0f RPM (sabotaged FF)", faultTestRpm));
+        core.setConfig(faultBadCfg.copy());
+        core.setSimplePidfMode(false);
+        core.resetController();
+        motorMask = MotorMask.BOTH;
+        core.setTargetRpm(faultTestRpm);
+        tApply = Double.NaN;
+    }
+
+    private void stepFaultTest(double t) {
+        double el = t - tApply;
+        double rpm = core.rpm();
+        double err = Math.abs(faultTestRpm - rpm);
+        double over = Math.max(0.0, rpm - faultTestRpm);
+
+        if (phase == 0) {
+            if (over > recFsaMaxOverRpm) recFsaMaxOverRpm = over;
+            if (Double.isNaN(recFsaConfirmSec) && core.isFaultRepairActive()) {
+                recFsaConfirmSec = el;
+            }
+            if (el >= 0.40 && core.isReady()) {
+                recFsaReachedReady = true;
+            }
+            if (el >= 2.90) {
+                faultTailErrSum += err;
+                faultTailErrCnt++;
+            }
+            if (el < 3.50) return;
+
+            recFsaFinalErrRpm = faultTailErrCnt > 0 ? (faultTailErrSum / faultTailErrCnt) : err;
+            phase = 1;
+            tPhase = t;
+            stageDesc = "coast pause (0.6 s)";
+            cmdOpen(0.0, MotorMask.BOTH);
+            return;
+        }
+
+        if (phase == 1) {
+            if (el < 0.60) return;
+
+            phase = 2;
+            tPhase = t;
+            faultTailErrSum = 0.0;
+            faultTailErrCnt = 0;
+            stageDesc = String.format(Locale.US,
+                    "2/2 Simple PIDF @ %.0f RPM (sabotaged FF)", faultTestRpm);
+            core.setConfig(faultBadCfg.copy());
+            core.setSimplePidfMode(true);
+            core.resetController();
+            motorMask = MotorMask.BOTH;
+            core.setTargetRpm(faultTestRpm);
+            tApply = Double.NaN;
+            return;
+        }
+
+        // Phase 2: Simple PIDF (3.5 s)
+        if (over > pidfMaxOverRpm) pidfMaxOverRpm = over;
+        if (el >= 0.25 && core.isReady()) {
+            pidfReachedReady = true;
+        }
+        if (err <= faultBadCfg.readyToleranceRpm) {
+            if (Double.isNaN(pidfSettledSince)) pidfSettledSince = el;
+            if (Double.isNaN(pidfSettleSec) && (el - pidfSettledSince) >= 0.15) {
+                pidfSettleSec = pidfSettledSince;
+            }
+        } else {
+            pidfSettledSince = Double.NaN;
+            pidfSettleSec = Double.NaN;
+        }
+        if (el >= 2.90) {
+            faultTailErrSum += err;
+            faultTailErrCnt++;
+        }
+        if (el < 3.50) return;
+
+        pidfFinalErrRpm = faultTailErrCnt > 0 ? (faultTailErrSum / faultTailErrCnt) : err;
+        faultTestDone = true;
+        core.setSimplePidfMode(false);
+        core.setConfig(savedCfg.copy());
+        stopShooter();
         enter(Stage.DONE, t, "complete");
     }
 
-    // ==================== Ultra-Clean 5-Line Driver Station Telemetry ====================
+    // ==================== Driver Station Telemetry ====================
     private void showTelemetry() {
         if (stage == Stage.DONE && finalCfg != null) {
             double autoDrop = Range.clip(0.024 * finalCfg.plantAccel, 45.0, 260.0);
@@ -509,38 +762,55 @@ public class ShooterTunarOpMode extends OpMode {
                     finalCfg.deadTimeSec * 1000.0, finalCfg.plantAccel, dtMean * 1000.0,
                     finalCfg.noiseStdRpm, autoDrop));
             telemetry.addData("JSON", saveStatus);
-            telemetry.addData("Copy", String.format(Locale.US,
-                    "shooter.setGains(%.4f, %.7f, %.6f, %.6f, %.6f, %.4f, %.0f);",
-                    finalCfg.kS, finalCfg.kV, finalCfg.kP, finalCfg.kI, finalCfg.kQ,
-                    finalCfg.deadTimeSec, finalCfg.plantAccel));
+            if (faultTestDone) {
+                String confStr = Double.isFinite(recFsaConfirmSec)
+                        ? String.format(Locale.US, "%.1fs", recFsaConfirmSec) : "none";
+                String setStr = Double.isFinite(pidfSettleSec)
+                        ? String.format(Locale.US, "%.1fs", pidfSettleSec) : ">3.5s";
+                telemetry.addData("FaultTest", String.format(Locale.US,
+                        "%s | FaultTest RecFSA: conf=%s err=%.0fRPM ov=+%.0f rdy=%s vs PIDF: set=%s err=%.0fRPM ov=+%.0f rdy=%s | X=retest faults",
+                        savedOk ? "Saved OK" : "SAVE FAIL",
+                        confStr, recFsaFinalErrRpm, recFsaMaxOverRpm, recFsaReachedReady ? "Y" : "N",
+                        setStr, pidfFinalErrRpm, pidfMaxOverRpm, pidfReachedReady ? "Y" : "N"));
+            }
+            telemetry.addData("Gains", String.format(Locale.US,
+                    "kS=%.4f kV=%.7f kP=%.6f kI=%.6f kQ=%.6f",
+                    finalCfg.kS, finalCfg.kV, finalCfg.kP, finalCfg.kI, finalCfg.kQ));
+            telemetry.addData("Action", "Press X to retest faults, or A for full rerun");
             telemetry.update();
             return;
         }
         if (stage == Stage.ABORTED) {
             telemetry.addData("Status", "ABORTED");
             telemetry.addData("Reason", abortReason);
-            telemetry.addData("Action", "Fix issue, then press A to retry");
+            if (savedOk) {
+                telemetry.addData("JSON", saveStatus);
+            }
+            telemetry.addData("Action", savedOk
+                    ? "Healthy JSON kept. Press X to retest faults, or A for full retry"
+                    : "Fix issue, then press A to retry");
             telemetry.update();
             return;
         }
         telemetry.addData("Stage", stageLabel() + " - " + stageDesc);
         telemetry.addData("Live", String.format(Locale.US, "RPM %.0f  pwr %.2f  V %.1f",
-                shooter.rpm(), shooter.power(), shooter.batteryVoltage()));
+                core.rpm(), core.power(), core.batteryVoltage()));
         telemetry.addData("Action", stage == Stage.IDLE
-                ? "Press A to start Shooter Tunar (no balls needed)"
-                : "Running... Press Y to emergency stop");
+                ? "Press A to start ShooterTunar (no balls needed)"
+                : "Running... Press B or Y for instant E-stop");
         telemetry.update();
     }
 
     private String stageLabel() {
         switch (stage) {
-            case IDLE:     return "[0/4] IDLE";
-            case MOTOR:    return "[0/4] MOTOR";
-            case FF:       return "[1/4] FF";
-            case PLANT:    return "[2/4] PLANT";
-            case NOISE:    return "[3/4] NOISE";
-            case VALIDATE: return "[4/4] VALIDATE";
-            default:       return stage.name();
+            case IDLE:       return "[0/5] IDLE";
+            case MOTOR:      return "[0/5] MOTOR";
+            case FF:         return "[1/5] FF";
+            case PLANT:      return "[2/5] PLANT";
+            case NOISE:      return "[3/5] NOISE";
+            case VALIDATE:   return "[4/5] VALIDATE";
+            case FAULT_TEST: return "[5/5] FAULT_TEST";
+            default:         return stage.name();
         }
     }
 
@@ -550,28 +820,48 @@ public class ShooterTunarOpMode extends OpMode {
     }
 
     private void abort(String why) {
-        shooter.stop(); stage = Stage.ABORTED; abortReason = why;
+        if (core != null) {
+            core.setSimplePidfMode(false);
+            if (savedCfg != null) core.setConfig(savedCfg.copy());
+        }
+        stopShooter(); stage = Stage.ABORTED; abortReason = why;
     }
 
-    private void cmdOpen(double p, FsaShooter.MotorMask mask) {
-        shooter.setOpenLoopPower(p, mask); tApply = Double.NaN;
+    private void cmdOpen(double p, MotorMask mask) {
+        motorMask = mask != null ? mask : MotorMask.BOTH;
+        core.setOpenLoopPower(p);
+        tApply = Double.NaN;
     }
 
     private void cmdOpenU(double u12) {
-        double v = Range.clip(shooter.batteryVoltage(), 8.0, 14.5);
-        shooter.setOpenLoopPower(Range.clip(u12 * 12.0 / v, -1.0, 1.0));
+        double v = Range.clip(core.batteryVoltage(), MIN_VOLTAGE, MAX_VOLTAGE);
+        motorMask = MotorMask.BOTH;
+        core.setOpenLoopPower(Range.clip(u12 * NOMINAL_VOLTAGE / v, -1.0, 1.0));
         tApply = Double.NaN;
     }
 
     private double uFor(double rpm) { return fitKS + fitKV * rpm; }
 
-    private FsaShooter.Config makeBaseConfig() {
-        FsaShooter.Config c = new FsaShooter.Config();
-        c.kS = fitKS; c.kV = fitKV; c.deadTimeSec = deadTimeSec; c.plantAccel = plantB0;
-        c.coastTauSec = coastTau; c.noiseStdRpm = noiseStdRaw;
+    private FsaShooterCore.Config makeBaseConfig() {
+        FsaShooterCore.Config c = new FsaShooterCore.Config();
+        c.kS = fitKS;
+        c.kV = fitKV;
+        c.deadTimeSec = deadTimeSec;
+        c.plantAccel = plantB0;
+        c.coastTauSec = coastTau;
+        c.noiseStdRpm = noiseStdRaw;
         c.iZoneRpm = Math.max(30.0, Math.max(0.04 * rpmHigh, 3.5 * noiseStdRaw));
         c.readyToleranceRpm = Math.max(20.0, Math.max(0.02 * rpmHigh, 2.5 * noiseStdFilt));
-        c.maxRpm = Math.max(2500.0, WORKING_RPM_MAX * 2.0);
+        c.maxRpm = MAX_RPM;
+        c.nominalVoltage = NOMINAL_VOLTAGE;
+        c.minCompVoltage = MIN_VOLTAGE;
+        c.maxCompVoltage = MAX_VOLTAGE;
+        c.ffVoltageComp = true;
+        c.fullVoltageComp = false;
+        c.allowNegativePower = false;
+        c.ticksPerRev = TICKS_PER_REV;
+        c.wheelPerEncoder = GEAR_RATIO;
+        c.encoderReversed = ENCODER_REVERSE;
         return c;
     }
 
@@ -585,8 +875,11 @@ public class ShooterTunarOpMode extends OpMode {
         if (tr < 1.5) return false;
         double sl = slopeFrom(holdBuf, tr - 0.5);
         double tol = Math.max(15.0, 0.015 * Math.abs(filt));
-        if (Math.abs(sl) < tol) { if (Double.isNaN(holdSteadySince)) holdSteadySince = t; }
-        else holdSteadySince = Double.NaN;
+        if (Math.abs(sl) < tol) {
+            if (Double.isNaN(holdSteadySince)) holdSteadySince = t;
+        } else {
+            holdSteadySince = Double.NaN;
+        }
         return (!Double.isNaN(holdSteadySince) && t - holdSteadySince >= 0.8) || tr >= timeoutSec;
     }
 
@@ -624,7 +917,7 @@ public class ShooterTunarOpMode extends OpMode {
     private static double[] fitLine(List<double[]> pts, double lo, double hi) {
         double n = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
         for (double[] p : pts) {
-            boolean unsat = p[3] <= 1.0 || p[0] * 12.0 / p[3] < 0.97;
+            boolean unsat = p[3] <= 1.0 || p[0] * NOMINAL_VOLTAGE / p[3] < 0.97;
             if (p[1] >= lo && p[1] <= hi && unsat) {
                 n++; sx += p[1]; sy += p[0]; sxx += p[1] * p[1]; sxy += p[1] * p[0];
             }
@@ -682,9 +975,8 @@ public class ShooterTunarOpMode extends OpMode {
         for (int i = 0; i < n; i++) {
             double[] r = s.get(i);
             ts[i] = r[0]; rr[i] = r[1]; pw[i] = r[2];
-            ue[i] = r[2] * Range.clip(r[3] > 1.0 ? r[3] : 12.0, 8.0, 14.5) / 12.0;
+            ue[i] = r[2] * Range.clip(r[3] > 1.0 ? r[3] : NOMINAL_VOLTAGE, MIN_VOLTAGE, MAX_VOLTAGE) / NOMINAL_VOLTAGE;
         }
-        // Time-windowed pre-pulse baseline (last 0.12 s, dt-invariant)
         double t0Ref = ts[startIdx - 1];
         double w0 = 0.0;
         int wCnt = 0;

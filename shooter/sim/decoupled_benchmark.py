@@ -1783,7 +1783,7 @@ class CtrlSoftFSADriven(FSABaseController):
 
 class CtrlFaultAdaptFFBoostDeRate(FSABaseController):
     """
-    FaultAdapt_FFBoost_DeRate (Tuna's exact idea: "ff yukarı çekme gibi hareketler"):
+    FaultAdapt_FFBoost_DeRate (feedforward lift + FSA de-rating on fault):
     - Uses IMM3_Bayes strictly decoupled P_ball and P_fault.
     - On P_ball: soft (1 - P_ball) FSA buffer scaling for fast, low-overshoot ball recovery.
     - On P_fault: smoothly boosts feedforward u_ff via learned persistent residual u_bias_hat,
@@ -1831,7 +1831,7 @@ class CtrlFaultAdaptFFBoostDeRate(FSABaseController):
             # Physics-informed target boost from d_hat, refined by slow steady-state error integration
             u_from_d = est["d_hat"] / NOM_B0
             if self.u_ff_boost < 0.70 * u_from_d:
-                # Fast initial FF lift ("FF yukarı çekme") when fault first hits!
+                # Fast initial feedforward lift when fault first hits!
                 self.u_ff_boost += (1.0 - math.exp(-dt / 0.14)) * (0.85 * u_from_d - self.u_ff_boost)
             # Fine steady-state error integral trim (handles any b0 gain loss OR dead battery exact V drop!)
             k_trim = 0.0038 * pf
