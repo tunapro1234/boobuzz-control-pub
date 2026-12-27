@@ -356,7 +356,7 @@ public final class ShotTableM7 {
     /**
      * Loads a binary M7 shot table from any {@link InputStream} and closes the stream.
      * Works directly with Android FTC assets:
-     * {@code ShotTableM7.load(hardwareMap.appContext.getAssets().open("m7_shot_table.bin"))}.
+     * {@code ShotTableM7.load(hardwareMap.appContext.getAssets().open("messi7_shot_table.bin"))}.
      */
     public static ShotTableM7 load(InputStream in) throws IOException {
         if (in == null) {
@@ -366,7 +366,7 @@ public final class ShotTableM7 {
     }
 
     /**
-     * Loads a binary M7 shot table from a file on disk (e.g., {@code /sdcard/FIRST/m7_shot_table.bin}).
+     * Loads a binary M7ST v1 shot table from a file on disk (e.g., {@code /sdcard/FIRST/messi7_shot_table.bin}).
      */
     public static ShotTableM7 loadFromFile(File file) throws IOException {
         if (file == null) {
@@ -385,7 +385,7 @@ public final class ShotTableM7 {
 
     /**
      * Loads the default classpath resource {@value #DEFAULT_RESOURCE_PATH}
-     * (e.g., {@code TeamCode/src/main/resources/m7_shot_table.bin}).
+     * (e.g., {@code TeamCode/src/main/resources/messi7_shot_table.bin}).
      */
     public static ShotTableM7 loadFromResource() throws IOException {
         return loadFromResource(DEFAULT_RESOURCE_PATH);
@@ -393,7 +393,7 @@ public final class ShotTableM7 {
 
     /**
      * Loads a binary M7 shot table from a classpath resource
-     * (e.g., {@code "/m7_shot_table.bin"}).
+     * (e.g., {@code "/messi7_shot_table.bin"}).
      */
     public static ShotTableM7 loadFromResource(String resourcePath) throws IOException {
         String path = (resourcePath == null || resourcePath.isEmpty())
@@ -652,7 +652,7 @@ public final class ShotTableM7 {
     }
 
     /**
-     * Exact 3D Shoot-on-the-Move solver matching ShotTableGen's drag cancellation and
+     * Exact 3D Shoot-on-the-Move solver matching Messi7TableGen's drag cancellation and
      * bidirectional outward hood fallback. Zero allocation on the hot path.
      */
     public boolean solveMoving(double distIn, double vRadInS, double vTanInS,

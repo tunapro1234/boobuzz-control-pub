@@ -1502,10 +1502,8 @@ public final class Messi7TableGen {
         if (p.compareM7) {
             TableData m7Tbl = null;
             String m7Source = "rebuilt M7 baseline";
-            File m7File = (p.m7Path != null && !p.m7Path.isEmpty())
-                    ? new File(p.m7Path)
-                    : new File(outFile.getParentFile(), "m7_shot_table.bin");
-            if (m7File.isFile()) {
+            File m7File = (p.m7Path != null && !p.m7Path.isEmpty()) ? new File(p.m7Path) : null;
+            if (m7File != null && m7File.isFile()) {
                 TableData cand = readBinary(m7File);
                 boolean samePhys = Double.compare(cand.kvMax, loaded.kvMax) == 0
                         && Double.compare(cand.dkv, loaded.dkv) == 0
